@@ -7,6 +7,7 @@ import { prisma } from '../../lib/prisma';
 import { Errors } from '../../lib/errors';
 import { actorFrom, writeAudit } from '../../lib/audit';
 import { uuidParam } from '../../lib/http';
+import { resolveRetakePolicy, sittingCloseForAttempt } from '../../lib/exam-policy';
 import { env } from '../../config/env';
 import { mediaUrl, mediaView } from '../../lib/media';
 import { notifyUsers } from '../../lib/notify';
@@ -199,6 +200,11 @@ const presentExam = (exam: ExamDetail & { _count?: { sections: number } }) => ({
   requiresCode: Boolean(exam.publicAccessCodeHash),
   publicOpensAt: exam.publicOpensAt,
   publicClosesAt: exam.publicClosesAt,
+  effectiveCloseAt: sittingCloseForAttempt({
+    isPublic: exam.sittings[0]?.isPublic ?? false,
+    endsAt: exam.sittings[0]?.endsAt,
+    exam: { audience: exam.audience, publicClosesAt: exam.publicClosesAt },
+  }),
   publishedAt: exam.publishedAt,
   createdAt: exam.createdAt,
   publicUrl:
@@ -277,8 +283,11 @@ export const createExam = async (req: Request, res: Response) => {
   const accessCode = body.accessCode?.trim() || (body.audience === 'PUBLIC' ? crypto.randomInt(100000, 999999).toString() : undefined);
   const codeHash = accessCode ? await bcrypt.hash(accessCode, 10) : null;
 
+  const retakePolicy = resolveRetakePolicy(body.settings);
   const settings = {
     ...body.settings,
+    allowRetake: retakePolicy.allowRetake,
+    maxAttempts: retakePolicy.maxAttempts,
     ...(accessCode ? { accessCode } : {}),
     ...(body.durationMin ? { durationMin: body.durationMin } : {}),
     ...(body.passMark !== undefined ? { passMark: body.passMark } : {}),
@@ -426,7 +435,17 @@ export const updateExam = async (req: Request, res: Response) => {
   });
   if (!exam) throw Errors.notFound('Exam');
 
-  const attempts = await prisma.attempt.count({ where: { sitting: { examId: id } } });
+  const attempts = await prisma.attempt.count({
+    where: {
+      sitting: { examId: id },
+      OR: [
+        { status: { not: 'NOT_STARTED' } },
+        { questions: { some: {} } },
+        { answers: { some: {} } },
+        { results: { some: {} } },
+      ],
+    },
+  });
   if (attempts > 0) {
     throw Errors.conflict('EXAM_IN_USE', 'This exam has candidate attempts and can no longer be edited.');
   }
@@ -447,6 +466,12 @@ export const updateExam = async (req: Request, res: Response) => {
           : {}),
       }
     : undefined;
+
+  if (newSettings) {
+    const retakePolicy = resolveRetakePolicy(newSettings);
+    newSettings.allowRetake = retakePolicy.allowRetake;
+    newSettings.maxAttempts = retakePolicy.maxAttempts;
+  }
 
   const accessCodeHash =
     body.accessCode === undefined
@@ -529,7 +554,14 @@ export const deleteExam = async (req: Request, res: Response) => {
         select: {
           id: true,
           batches: { select: { id: true } },
-          _count: { select: { attempts: true, incidents: true } },
+          attempts: {
+            select: {
+              id: true,
+              status: true,
+              _count: { select: { questions: true, answers: true, results: true } },
+            },
+          },
+          _count: { select: { incidents: true } },
         },
       },
     },
@@ -537,7 +569,12 @@ export const deleteExam = async (req: Request, res: Response) => {
   if (!exam) throw Errors.notFound('Exam');
 
   const inUse = exam.sittings.some(
-    (s) => s._count.attempts || s.batches || s._count.incidents,
+    (s) =>
+      s.attempts.some(
+        (attempt) =>
+          attempt.status !== 'NOT_STARTED' ||
+          Object.values(attempt._count).some((count) => count > 0),
+      ) || s.batches.length > 0 || s._count.incidents > 0,
   );
   if (inUse) {
     throw Errors.conflict('EXAM_IN_USE', 'This exam has attempts or results. Archive it instead of deleting.');

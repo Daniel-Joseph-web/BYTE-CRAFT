@@ -65,10 +65,10 @@ export default function PublicExamLanding() {
   const [starting, setStarting] = React.useState(false);
 
   React.useEffect(() => {
-    if (typeof window !== "undefined") {
-      const q = new URLSearchParams(window.location.search).get("code");
-      if (q) setAccessCode(q.toUpperCase());
-    }
+    const q = new URLSearchParams(window.location.search).get("code");
+    if (!q) return;
+    const timer = window.setTimeout(() => setAccessCode(q.toUpperCase()), 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const [existing, setExisting] = React.useState<{ attemptId: string; token: string; name?: string } | null>(null);
@@ -76,22 +76,25 @@ export default function PublicExamLanding() {
   React.useEffect(() => {
     if (!slug) return;
     let active = true;
-    setLoading(true);
-    publicApi<{ data: PublicExamMeta }>(`/public/exams/${encodeURIComponent(slug)}`)
-      .then((res) => {
-        if (!active) return;
-        setExam(res.data);
-        setLoadError(null);
-      })
-      .catch((error) => {
-        if (active) setLoadError(publicErrorMessage(error));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    setExisting(readAttemptSession(slug));
+    const initialLoad = window.setTimeout(() => {
+      setLoading(true);
+      setExisting(readAttemptSession(slug));
+      void publicApi<{ data: PublicExamMeta }>(`/public/exams/${encodeURIComponent(slug)}`)
+        .then((res) => {
+          if (!active) return;
+          setExam(res.data);
+          setLoadError(null);
+        })
+        .catch((error) => {
+          if (active) setLoadError(publicErrorMessage(error));
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+    }, 0);
     return () => {
       active = false;
+      window.clearTimeout(initialLoad);
     };
   }, [slug]);
 

@@ -1,9 +1,18 @@
 import { Request, Response } from 'express';
+import { Prisma } from '@bytecraft/db';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma';
 import { Errors } from '../../lib/errors';
 import { actorFrom, writeAudit } from '../../lib/audit';
 import { uuidParam } from '../../lib/http';
+import {
+  attemptClosureReason,
+  earlierDate,
+  isCompletedAttemptStatus,
+  resolveInfractionPolicy,
+} from '../../lib/exam-policy';
+import { getGroup } from '../../lib/settings';
+import { scoreAttempt, handleClosedAttemptError } from '../public-exams/scoring';
 
 const extendSchema = z.object({
   sittingId: z.string().uuid(),
@@ -43,11 +52,12 @@ export const listQuizControls = async (_req: Request, res: Response) => {
           settings: true,
         },
       },
+      attempts: {
+        where: { status: { not: 'NOT_STARTED' } },
+        select: { id: true },
+      },
       _count: {
-        select: {
-          students: true,
-          attempts: true,
-        },
+        select: { students: true },
       },
     },
     orderBy: [{ startsAt: 'desc' }],
@@ -61,10 +71,10 @@ export const listQuizControls = async (_req: Request, res: Response) => {
       kind: s.exam.kind,
       status: mapSittingStatus(s.status),
       startsAt: s.startsAt.toISOString(),
-      endsAt: s.endsAt.toISOString(),
+      endsAt: s.endsAt?.toISOString() ?? null,
       venue: s.venue ?? 'Online',
       registered: s._count.students,
-      attempts: s._count.attempts,
+      attempts: s.attempts.length,
       openForRetakes: Boolean(settings.allowRetake),
       isPublic: s.isPublic || s.exam.audience === 'PUBLIC',
     };
@@ -87,11 +97,13 @@ export const listControlAttempts = async (req: Request, res: Response) => {
   if (!sitting) throw Errors.notFound('Quiz window');
 
   const attempts = await prisma.attempt.findMany({
-    where: { sittingId },
+    where: { sittingId, status: { not: 'NOT_STARTED' } },
     select: {
       id: true,
       status: true,
       attemptNo: true,
+      tabSwitchCount: true,
+      retakeGrantedAt: true,
       student: { select: { id: true, names: true, email: true } },
       results: {
         where: { isCurrent: true },
@@ -99,7 +111,7 @@ export const listControlAttempts = async (req: Request, res: Response) => {
         take: 1,
       },
     },
-    orderBy: [{ createdAt: 'desc' }],
+    orderBy: [{ attemptNo: 'desc' }],
   });
 
   res.json({
@@ -107,6 +119,8 @@ export const listControlAttempts = async (req: Request, res: Response) => {
       id: a.id,
       status: a.status,
       attemptNo: a.attemptNo,
+      tabSwitchCount: a.tabSwitchCount,
+      retakeGranted: Boolean(a.retakeGrantedAt),
       user: { names: a.student.names || a.student.email || 'Member' },
       score: a.results[0] ? Number(a.results[0].percent) : null,
     })),
@@ -115,63 +129,104 @@ export const listControlAttempts = async (req: Request, res: Response) => {
 
 /**
  * POST /api/v1/admin/controls/extend
- * Extends the sitting's closing time and adds extraMinutes/deadlineAt to active attempts.
+ * Adds extraMinutes/deadlineAt to active attempts. A finite closing window moves
+ * with the attempt deadline; an open-ended sitting remains open-ended.
  */
 export const extendQuizWindow = async (req: Request, res: Response) => {
   const body = extendSchema.parse(req.body);
   const actor = actorFrom(req, res);
 
-  const sitting = await prisma.sitting.findUnique({
-    where: { id: body.sittingId },
-    select: { id: true, endsAt: true, status: true },
-  });
-  if (!sitting) throw Errors.notFound('Quiz window');
-  if (sitting.status === 'CANCELLED') {
-    throw Errors.conflict('SITTING_CANCELLED', 'Cannot extend a cancelled quiz window.');
-  }
-
-  const deltaMs = body.minutes * 60_000;
-  const newEndsAt = new Date(Math.max(sitting.endsAt.getTime(), Date.now()) + deltaMs);
-
   const updated = await prisma.$transaction(async (tx) => {
+    // Match start/grant/schedule lock order and use fresh dates after waiting.
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${body.sittingId} FOR UPDATE`;
+    const sitting = await tx.sitting.findUnique({
+      where: { id: body.sittingId },
+      select: {
+        id: true,
+        endsAt: true,
+        status: true,
+        isPublic: true,
+        examId: true,
+        exam: { select: { audience: true, publicClosesAt: true } },
+      },
+    });
+    if (!sitting) throw Errors.notFound('Quiz window');
+    if (sitting.status === 'CANCELLED') {
+      throw Errors.conflict('SITTING_CANCELLED', 'Cannot extend a cancelled quiz window.');
+    }
+    await tx.$queryRaw`SELECT id FROM exams WHERE id = ${sitting.examId} FOR UPDATE`;
+    const exam = await tx.exam.findUnique({
+      where: { id: sitting.examId },
+      select: { id: true, audience: true, publicClosesAt: true },
+    });
+    if (!exam) throw Errors.notFound('Quiz');
+
+    const now = Date.now();
+    const deltaMs = body.minutes * 60_000;
+    const extendFinite = (value: Date | null) => value
+      ? new Date(Math.max(value.getTime(), now) + deltaMs)
+      : null;
+    const isPublic = sitting.isPublic || sitting.exam.audience === 'PUBLIC' || exam.audience === 'PUBLIC';
+    // Never invent a closing date. Extend only windows that already exist.
+    const newSittingEndsAt = extendFinite(sitting.endsAt);
+    const newExamClosesAt = isPublic ? extendFinite(exam.publicClosesAt) : exam.publicClosesAt;
+    const effectiveClose = earlierDate(newSittingEndsAt, isPublic ? newExamClosesAt : null);
+
     const nextSitting = await tx.sitting.update({
       where: { id: sitting.id },
-      data: { endsAt: newEndsAt },
+      data: { endsAt: newSittingEndsAt },
       select: { id: true, endsAt: true },
     });
+    if (isPublic) {
+      await tx.exam.update({
+        where: { id: exam.id },
+        data: { publicClosesAt: newExamClosesAt },
+      });
+    }
 
     const activeAttempts = await tx.attempt.findMany({
       where: { sittingId: sitting.id, status: { in: ['IN_PROGRESS', 'PAUSED'] } },
       select: { id: true, extraMinutes: true, deadlineAt: true },
     });
-
+    let updatedAttempts = 0;
     for (const attempt of activeAttempts) {
-      await tx.attempt.update({
-        where: { id: attempt.id },
+      const extendedDeadline = attempt.deadlineAt
+        ? new Date(attempt.deadlineAt.getTime() + deltaMs)
+        : null;
+      const deadlineAt = extendedDeadline && effectiveClose && effectiveClose < extendedDeadline
+        ? effectiveClose
+        : extendedDeadline ?? effectiveClose;
+      const updated = await tx.attempt.updateMany({
+        where: { id: attempt.id, status: { in: ['IN_PROGRESS', 'PAUSED'] } },
         data: {
           extraMinutes: attempt.extraMinutes + body.minutes,
-          ...(attempt.deadlineAt
-            ? { deadlineAt: new Date(attempt.deadlineAt.getTime() + deltaMs) }
-            : {}),
+          deadlineAt,
         },
       });
+      updatedAttempts += updated.count;
     }
 
     await writeAudit(tx, actor, {
       action: 'controls.extend',
       targetType: 'Sitting',
       targetId: sitting.id,
-      before: { endsAt: sitting.endsAt },
-      after: { endsAt: newEndsAt, minutes: body.minutes, activeAttemptsUpdated: activeAttempts.length },
+      before: { endsAt: sitting.endsAt, publicClosesAt: exam.publicClosesAt },
+      after: {
+        endsAt: newSittingEndsAt,
+        publicClosesAt: newExamClosesAt,
+        minutes: body.minutes,
+        activeAttemptsUpdated: updatedAttempts,
+      },
     });
 
-    return { nextSitting, updatedAttempts: activeAttempts.length };
-  });
+    return { nextSitting, newExamClosesAt, updatedAttempts };
+  }, { timeout: 30000, maxWait: 10000 });
 
   res.json({
     data: {
       sittingId: updated.nextSitting.id,
-      endsAt: updated.nextSitting.endsAt.toISOString(),
+      endsAt: updated.nextSitting.endsAt?.toISOString() ?? null,
+      publicClosesAt: updated.newExamClosesAt?.toISOString() ?? null,
       updatedAttempts: updated.updatedAttempts,
     },
   });
@@ -179,8 +234,8 @@ export const extendQuizWindow = async (req: Request, res: Response) => {
 
 /**
  * POST /api/v1/admin/controls/retake
- * Clears the selected attempt (and its dependent rows) in a transaction so the
- * member can take a fresh attempt cleanly on their next sign-in.
+ * Marks the selected completed attempt as authorized for one fresh attempt in
+ * a transaction, preserving its answers, result, and audit history.
  */
 export const grantQuizRetake = async (req: Request, res: Response) => {
   const body = retakeSchema.parse(req.body);
@@ -190,36 +245,72 @@ export const grantQuizRetake = async (req: Request, res: Response) => {
     where: { id: body.attemptId, sittingId: body.sittingId },
     select: {
       id: true,
+      sittingId: true,
       studentId: true,
       status: true,
+      guestEmail: true,
+      retakeGrantedAt: true,
+      sitting: { select: { examId: true, isPublic: true, exam: { select: { audience: true } } } },
       student: { select: { names: true, email: true } },
     },
   });
   if (!attempt) throw Errors.notFound('Attempt');
+  if (attempt.status === 'NOT_STARTED') {
+    throw Errors.conflict('ATTEMPT_NOT_COMPLETED', 'A not-started placeholder is not a real attempt and cannot be granted a retake.');
+  }
 
   await prisma.$transaction(async (tx) => {
-    await tx.result.deleteMany({ where: { attemptId: attempt.id } });
-    await tx.answerEvent.deleteMany({ where: { attemptId: attempt.id } });
-    await tx.answer.deleteMany({ where: { attemptId: attempt.id } });
-    await tx.attemptQuestion.deleteMany({ where: { attemptId: attempt.id } });
-    await tx.attemptEvent.deleteMany({ where: { attemptId: attempt.id } });
-    await tx.flag.deleteMany({ where: { attemptId: attempt.id } });
-    await tx.intervention.deleteMany({ where: { attemptId: attempt.id } });
-    await tx.attempt.delete({ where: { id: attempt.id } });
+    // Serialize grants with both public exam-wide starts and internal
+    // sitting-scoped starts. Keep sitting -> exam -> attempt lock order.
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${body.sittingId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM exams WHERE id = ${attempt.sitting.examId} FOR UPDATE`;
+    const isPublic = attempt.sitting.isPublic || attempt.sitting.exam.audience === 'PUBLIC';
+    const latestWhere: Prisma.AttemptWhereInput = isPublic
+      ? {
+          sitting: { examId: attempt.sitting.examId },
+          OR: [
+            { studentId: attempt.studentId },
+            ...(attempt.guestEmail ? [{ guestEmail: attempt.guestEmail }] : []),
+          ],
+          status: { not: 'NOT_STARTED' },
+        }
+      : {
+          sittingId: body.sittingId,
+          studentId: attempt.studentId,
+          status: { not: 'NOT_STARTED' },
+        };
+    const latest = await tx.attempt.findFirst({
+      where: latestWhere,
+      orderBy: isPublic
+        ? [{ createdAt: 'desc' }, { attemptNo: 'desc' }]
+        : [{ attemptNo: 'desc' }],
+      select: { id: true, status: true, retakeGrantedAt: true },
+    });
+    if (!latest || latest.id !== attempt.id) {
+      throw Errors.conflict('RETAKE_LATEST_ONLY', 'Grant a retake from the candidate’s latest attempt.');
+    }
+    if (!isCompletedAttemptStatus(latest.status)) {
+      throw Errors.conflict('ATTEMPT_ACTIVE', 'This attempt is still active. Use the window reset controls instead.');
+    }
+
+    await tx.attempt.update({
+      where: { id: attempt.id },
+      data: { retakeGrantedAt: latest.retakeGrantedAt ?? new Date() },
+    });
 
     await writeAudit(tx, actor, {
       action: 'controls.retake',
       targetType: 'Attempt',
       targetId: attempt.id,
       before: { sittingId: body.sittingId, studentId: attempt.studentId, status: attempt.status },
-      after: { retakeGranted: true },
+      after: { retakeGranted: true, historyPreserved: true },
     });
   });
 
   const who = attempt.student.names || attempt.student.email || 'The member';
   res.json({
     data: {
-      message: `Retake granted — ${who} can start a fresh attempt now.`,
+      message: `Retake granted — ${who} can start one fresh attempt now. The previous result is preserved.`,
     },
   });
 };
@@ -232,13 +323,47 @@ export const resetQuizWindow = async (req: Request, res: Response) => {
   const body = resetSchema.parse(req.body);
   const actor = actorFrom(req, res);
 
-  const sitting = await prisma.sitting.findUnique({
+  const lockTarget = await prisma.sitting.findUnique({
     where: { id: body.sittingId },
-    select: { id: true },
+    select: { examId: true },
   });
-  if (!sitting) throw Errors.notFound('Quiz window');
+  if (!lockTarget) throw Errors.notFound('Quiz window');
 
   const count = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${body.sittingId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM exams WHERE id = ${lockTarget.examId} FOR UPDATE`;
+    const sitting = await tx.sitting.findUnique({
+      where: { id: body.sittingId },
+      select: {
+        id: true,
+        status: true,
+        endsAt: true,
+        isPublic: true,
+        exam: {
+          select: { settings: true, publicClosesAt: true, audience: true },
+        },
+      },
+    });
+    if (!sitting) throw Errors.notFound('Quiz window');
+
+    const examSettings = await getGroup('exam', tx);
+    const policy = resolveInfractionPolicy(sitting.exam.settings, examSettings);
+    const activeAttempts = await tx.attempt.findMany({
+      where: { sittingId: sitting.id, status: { in: ['IN_PROGRESS', 'PAUSED'] } },
+      select: { id: true, status: true, deadlineAt: true, tabSwitchCount: true },
+    });
+    for (const attempt of activeAttempts) {
+      const closure = attemptClosureReason(attempt, sitting, policy, new Date());
+      if (!closure) continue;
+      try {
+        await scoreAttempt(tx, attempt.id, { auto: true, endedReason: closure, policy });
+      } catch (error) {
+        await handleClosedAttemptError(error, tx, attempt.id);
+      }
+    }
+
+    // The status predicate is intentionally re-evaluated after reconciliation:
+    // expired/focus-locked rows must never be reopened by this control.
     const active = await tx.attempt.updateMany({
       where: { sittingId: sitting.id, status: { in: ['IN_PROGRESS', 'PAUSED'] } },
       data: {
@@ -257,11 +382,11 @@ export const resetQuizWindow = async (req: Request, res: Response) => {
     });
 
     return active.count;
-  });
+  }, { timeout: 30000, maxWait: 10000 });
 
   res.json({
     data: {
-      sittingId: sitting.id,
+      sittingId: body.sittingId,
       resetAttempts: count,
     },
   });

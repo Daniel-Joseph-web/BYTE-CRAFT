@@ -16,7 +16,7 @@ import {
   EyeOff,
 } from "lucide-react";
 import { useApi } from "@/lib/useApi";
-import { apiClient } from "@/lib/apiClient";
+import { apiClient, type ApiError } from "@/lib/apiClient";
 
 type SittingPayload = {
   sitting: {
@@ -29,15 +29,19 @@ type SittingPayload = {
     questionCount: number;
     status: string;
     startsAt?: string;
-    endsAt?: string;
+    endsAt?: string | null;
     requiresAccessCode: boolean;
     accessCode?: string | null;
-    instructions: Record<string, any> | null;
+    instructions: Record<string, unknown> | null;
     isAlreadyTaken?: boolean;
+    retakeGranted?: boolean;
+    focusLossLocked?: boolean;
     isGraceExpired?: boolean;
     isWindowClosed?: boolean;
     isNotStartedYet?: boolean;
     antiCheatEnabled?: boolean;
+    tabSwitchLimit?: number;
+    accessDeniedReason?: string | null;
   };
   candidate: {
     id: string;
@@ -47,43 +51,49 @@ type SittingPayload = {
     id: string;
     status: string;
     startedAt: string;
-    deadlineAt: string;
+    deadlineAt: string | null;
+    attemptNo?: number;
+    tabSwitchCount?: number;
+    retakeGranted?: boolean;
   } | null;
   isAlreadyTaken?: boolean;
+  retakeGranted?: boolean;
+  focusLossLocked?: boolean;
   isGraceExpired?: boolean;
   isWindowClosed?: boolean;
   isNotStartedYet?: boolean;
   antiCheatEnabled?: boolean;
+  accessDeniedReason?: string | null;
 };
 
-function getInstructionList(raw: any): string[] {
+function instructionLines(value: string): string[] {
+  return value
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^[-*•\d+.]\s*/, ""))
+    .filter((line) => line.length > 0);
+}
+
+function instructionItems(value: unknown[]): string[] {
+  return value
+    .map((item) => (typeof item === "string" ? item.trim() : JSON.stringify(item) ?? ""))
+    .filter((item) => item.length > 0);
+}
+
+function getInstructionList(raw: unknown): string[] {
   if (!raw) return [];
-  if (typeof raw === "string") {
-    return raw
-      .split(/\r?\n/)
-      .map((s) => s.trim().replace(/^[-*•\d+.]\s*/, ""))
-      .filter((s) => s.length > 0);
-  }
-  if (Array.isArray(raw)) {
-    return raw
-      .map((item) => (typeof item === "string" ? item.trim() : JSON.stringify(item)))
-      .filter((s) => s.length > 0);
-  }
+  if (typeof raw === "string") return instructionLines(raw);
+  if (Array.isArray(raw)) return instructionItems(raw);
   if (typeof raw === "object") {
-    if (Array.isArray(raw.rules)) return raw.rules.filter(Boolean);
-    if (Array.isArray(raw.items)) return raw.items.filter(Boolean);
-    if (typeof raw.text === "string") {
-      return raw.text
-        .split(/\r?\n/)
-        .map((s: string) => s.trim().replace(/^[-*•\d+.]\s*/, ""))
-        .filter((s: string) => s.length > 0);
-    }
-    if (typeof raw.general === "string") {
-      return raw.general
-        .split(/\r?\n/)
-        .map((s: string) => s.trim().replace(/^[-*•\d+.]\s*/, ""))
-        .filter((s: string) => s.length > 0);
-    }
+    const value = raw as {
+      rules?: unknown;
+      items?: unknown;
+      text?: unknown;
+      general?: unknown;
+    };
+    if (Array.isArray(value.rules)) return instructionItems(value.rules.filter(Boolean));
+    if (Array.isArray(value.items)) return instructionItems(value.items.filter(Boolean));
+    if (typeof value.text === "string") return instructionLines(value.text);
+    if (typeof value.general === "string") return instructionLines(value.general);
   }
   return [];
 }
@@ -105,9 +115,10 @@ export default function ExamStartPage() {
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   React.useEffect(() => {
-    if (!accessCode && data?.sitting?.accessCode) {
-      setAccessCode(data.sitting.accessCode);
-    }
+    if (accessCode || !data?.sitting?.accessCode) return;
+    const serverCode = data.sitting.accessCode;
+    const timer = window.setTimeout(() => setAccessCode(serverCode), 0);
+    return () => window.clearTimeout(timer);
   }, [data?.sitting?.accessCode, accessCode]);
 
   const handleStart = async (e: React.FormEvent) => {
@@ -133,9 +144,10 @@ export default function ExamStartPage() {
       if (res.data?.attemptId) {
         router.push(`/student/quiz/${sittingId}`);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
+      const apiError = err as ApiError;
       setSubmitError(
-        err?.message || "Failed to start quiz. Please verify the access code with your host."
+        apiError?.message || "Failed to start quiz. Please verify the access code with your host."
       );
     } finally {
       setSubmitting(false);
@@ -196,11 +208,17 @@ export default function ExamStartPage() {
     names: "Candidate",
   };
 
-  const isAlreadyTaken =
-    Boolean(data?.isAlreadyTaken) ||
-    Boolean(data?.sitting?.isAlreadyTaken) ||
-    data?.attempt?.status === "SUBMITTED" ||
-    data?.attempt?.status === "AUTO_SUBMITTED";
+  const retakeGranted = Boolean(
+    data?.retakeGranted || data?.sitting?.retakeGranted || data?.attempt?.retakeGranted,
+  );
+  const accessDeniedReason = data?.accessDeniedReason ?? data?.sitting?.accessDeniedReason ?? null;
+  const focusLossLocked = Boolean(data?.focusLossLocked || data?.sitting?.focusLossLocked);
+  const serverAlreadyTaken = data?.sitting?.isAlreadyTaken ?? data?.isAlreadyTaken;
+  const isAlreadyTaken = focusLossLocked || (typeof serverAlreadyTaken === "boolean"
+    ? serverAlreadyTaken
+    : !retakeGranted && ["SUBMITTED", "AUTO_SUBMITTED", "TERMINATED", "EXPIRED"].includes(data?.attempt?.status ?? ""));
+  const hasCompletedAttempt = ["SUBMITTED", "AUTO_SUBMITTED", "TERMINATED", "EXPIRED"].includes(data?.attempt?.status ?? "");
+  const isRetake = retakeGranted || (hasCompletedAttempt && !isAlreadyTaken);
 
   const isGraceExpired = Boolean(data?.isGraceExpired) || Boolean(data?.sitting?.isGraceExpired);
   const isWindowClosed =
@@ -220,7 +238,7 @@ export default function ExamStartPage() {
     .join("")
     .toUpperCase();
 
-  const isResuming = data?.attempt && data.attempt.status === "IN_PROGRESS";
+  const isResuming = data?.attempt && ["IN_PROGRESS", "PAUSED"].includes(data.attempt.status);
 
   return (
     <div className="max-w-3xl mx-auto py-8 px-4 space-y-6">
@@ -279,10 +297,18 @@ export default function ExamStartPage() {
             <div className="p-5 rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 space-y-2">
               <div className="flex items-center gap-2 font-bold text-base">
                 <AlertCircle size={20} className="text-amber-600 dark:text-amber-400" />
-                Quiz Already Taken
+                {accessDeniedReason === "FOCUS_LOSS_RETAKE_REQUIRED"
+                  ? "Focus-Loss Limit Reached"
+                  : accessDeniedReason === "MAX_ATTEMPTS"
+                    ? "Attempt Limit Reached"
+                    : "Quiz Already Taken"}
               </div>
               <p className="text-sm">
-                This quiz has already been submitted. Retakes are not available.
+                {accessDeniedReason === "FOCUS_LOSS_RETAKE_REQUIRED"
+                  ? "The focus-loss limit was reached and this attempt was submitted. Contact your administrator for an authorized retake."
+                  : accessDeniedReason === "MAX_ATTEMPTS"
+                    ? "The configured number of attempts has been used. Contact your administrator if you need another attempt."
+                    : "This quiz has already been submitted. Further access is locked; contact your administrator if you need a retake."}
               </p>
               <div className="pt-2">
                 <Link
@@ -400,7 +426,7 @@ export default function ExamStartPage() {
               <li className="flex items-start gap-2.5">
                 <div className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 mt-2 shrink-0" />
                 <span>
-                  Switching tabs or minimizing the window is monitored. Repeated infractions will terminate your quiz.
+                  Switching tabs or minimizing the window is monitored. Reaching the focus-loss limit of {sitting.tabSwitchLimit ?? 3} automatically submits the quiz and locks access until an admin grants a retake.
                 </span>
               </li>
               <li className="flex items-start gap-2.5">
@@ -474,6 +500,10 @@ export default function ExamStartPage() {
                     ) : isResuming ? (
                       <>
                         Resume Quiz <ArrowRight size={16} />
+                      </>
+                    ) : isRetake ? (
+                      <>
+                        Start Retake <ArrowRight size={16} />
                       </>
                     ) : (
                       <>

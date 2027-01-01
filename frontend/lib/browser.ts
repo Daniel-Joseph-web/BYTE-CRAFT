@@ -3,6 +3,36 @@
  * Standardizes browser APIs across Chrome, Safari, Firefox, Edge, Opera, Samsung Internet, iOS WebKit & Android Blink.
  */
 
+type LegacyNavigator = Navigator & {
+  msSaveBlob?: (blob: Blob, filename: string) => void;
+};
+
+type VendorFullscreenDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  mozFullScreenElement?: Element | null;
+  msFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+  webkitCancelFullScreen?: () => Promise<void> | void;
+  mozCancelFullScreen?: () => Promise<void> | void;
+  msExitFullscreen?: () => Promise<void> | void;
+};
+
+type VendorFullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+  webkitRequestFullScreen?: () => Promise<void> | void;
+  mozRequestFullScreen?: () => Promise<void> | void;
+  msRequestFullscreen?: () => Promise<void> | void;
+};
+
+/** Save a blob through the legacy IE API when it is available. */
+export function saveBlob(blob: Blob, filename: string): boolean {
+  if (typeof window === "undefined") return false;
+  const navigatorWithLegacyApi = window.navigator as LegacyNavigator;
+  if (!navigatorWithLegacyApi.msSaveBlob) return false;
+  navigatorWithLegacyApi.msSaveBlob(blob, filename);
+  return true;
+}
+
 // --- 1. Clipboard Copy with Legacy Fallback ---------------------------------
 export async function copyToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
@@ -58,7 +88,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
 // --- 2. Fullscreen Multi-Vendor API -----------------------------------------
 export function isFullscreen(): boolean {
   if (typeof document === "undefined") return false;
-  const doc = document as any;
+  const doc = document as VendorFullscreenDocument;
   return Boolean(
     doc.fullscreenElement ||
     doc.webkitFullscreenElement ||
@@ -69,7 +99,7 @@ export function isFullscreen(): boolean {
 
 export async function requestFullscreen(elem?: HTMLElement | null): Promise<void> {
   if (typeof document === "undefined") return;
-  const el = (elem || document.documentElement) as any;
+  const el = (elem || document.documentElement) as VendorFullscreenElement;
   if (!el) return;
 
   try {
@@ -91,7 +121,7 @@ export async function requestFullscreen(elem?: HTMLElement | null): Promise<void
 
 export async function exitFullscreen(): Promise<void> {
   if (typeof document === "undefined") return;
-  const doc = document as any;
+  const doc = document as VendorFullscreenDocument;
 
   try {
     if (doc.exitFullscreen) {

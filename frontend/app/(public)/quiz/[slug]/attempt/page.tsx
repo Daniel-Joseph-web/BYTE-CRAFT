@@ -62,6 +62,35 @@ interface SubmitResult {
 
 type SaveState = "saving" | "saved" | "error";
 
+type AttemptSection = {
+  id: string;
+  title: string;
+  position: number;
+  count?: number;
+  questionCount?: number;
+  timerMode?: string;
+  minutes?: number | null;
+  weight?: number;
+};
+
+type BroadcastPayload = {
+  type?: string;
+  sittingId?: string;
+  message?: unknown;
+  sentAt?: string;
+};
+
+type InterventionPayload = {
+  id?: string;
+  attemptId?: string;
+  action?: string;
+  message?: unknown;
+  reason?: unknown;
+  sentAt?: string;
+  extraMinutes?: number;
+  minutes?: number;
+};
+
 const isClosed = (status: string) => !["IN_PROGRESS", "PAUSED"].includes(status);
 
 function clock(seconds: number) {
@@ -84,9 +113,10 @@ function extractText(content: unknown): string {
   if (!content) return "";
   if (typeof content === "string") return content;
   if (typeof content === "object" && content !== null) {
-    if ("text" in content && typeof (content as any).text === "string") return (content as any).text;
-    if ("html" in content && typeof (content as any).html === "string") return (content as any).html;
-    if ("body" in content && typeof (content as any).body === "string") return (content as any).body;
+    const value = content as { text?: unknown; html?: unknown; body?: unknown };
+    if (typeof value.text === "string") return value.text;
+    if (typeof value.html === "string") return value.html;
+    if (typeof value.body === "string") return value.body;
     try {
       return JSON.stringify(content);
     } catch {
@@ -100,7 +130,7 @@ class QuestionErrorBoundary extends React.Component<
   { children: React.ReactNode },
   { hasError: boolean; error: Error | null }
 > {
-  constructor(props: any) {
+  constructor(props: { children: React.ReactNode }) {
     super(props);
     this.state = { hasError: false, error: null };
   }
@@ -174,11 +204,11 @@ export default function PublicExamAttempt() {
   const [completedSectionIds, setCompletedSectionIds] = React.useState<Set<string>>(new Set());
   const [sectionModalData, setSectionModalData] = React.useState<{
     completedSectionTitle: string;
-    pendingSections: { id: string; title: string; position: number; count: number }[];
-    nextSection?: { id: string; title: string; position: number; count: number };
+    pendingSections: AttemptSection[];
+    nextSection?: AttemptSection;
   } | null>(null);
   const [showPendingSectionsWarning, setShowPendingSectionsWarning] = React.useState<
-    { id: string; title: string; position: number; count: number }[] | null
+    AttemptSection[] | null
   >(null);
   const hasCheckedIntro = React.useRef(false);
 
@@ -188,8 +218,12 @@ export default function PublicExamAttempt() {
 
   // Anti-cheat tab switch monitoring state
   const [tabSwitches, setTabSwitches] = React.useState(0);
+  const tabSwitchesRef = React.useRef(0);
+  const tabSwitchReportPending = React.useRef(false);
+  const lastFocusLossEventRef = React.useRef(0);
+  const focusLossQueuedRef = React.useRef(false);
   const [tabWarningModal, setTabWarningModal] = React.useState<number | null>(null);
-  const tabSwitchLimit = 3;
+  const [tabSwitchLimit, setTabSwitchLimit] = React.useState(3);
   const [isFullscreen, setIsFullscreen] = React.useState(false);
 
   // Tools state (Scientific Calculator)
@@ -198,6 +232,8 @@ export default function PublicExamAttempt() {
   const [calcResult, setCalcResult] = React.useState("0");
 
   const chains = React.useRef(new Map<string, Promise<void>>());
+  const answersRef = React.useRef<Record<string, number[]>>({});
+  const flaggedRef = React.useRef<Record<string, boolean>>({});
   const submittingRef = React.useRef(false);
 
   const handleCalcEval = () => {
@@ -253,6 +289,52 @@ export default function PublicExamAttempt() {
     }
   };
 
+  const hydrate = (data: PublicAttempt) => {
+    setAttempt(data);
+    setRemaining(data.remainingSec ?? null);
+    const savedTabSwitchCount = data.tabSwitchCount ?? 0;
+    tabSwitchesRef.current = savedTabSwitchCount;
+    setTabSwitches(savedTabSwitchCount);
+    if (typeof data.tabSwitchLimit === "number") setTabSwitchLimit(data.tabSwitchLimit);
+
+    const initialAnswers: Record<string, number[]> = {};
+    const initialFlags: Record<string, boolean> = {};
+    const initialSaves: Record<string, SaveState> = {};
+
+    const questionsList = Array.isArray(data.questions) ? data.questions : [];
+    for (const q of questionsList) {
+      if (!q || !q.questionVersionId) continue;
+      const positions = q.saved?.positions ?? [];
+      const isFlagged = q.saved?.flagged ?? false;
+      initialAnswers[q.questionVersionId] = positions;
+      initialFlags[q.questionVersionId] = isFlagged;
+      if (positions.length > 0) {
+        initialSaves[q.questionVersionId] = "saved";
+      }
+    }
+
+    answersRef.current = initialAnswers;
+    flaggedRef.current = initialFlags;
+    setAnswers(initialAnswers);
+    setFlagged(initialFlags);
+    setSaveState(initialSaves);
+
+    if (data.result) {
+      setResult({
+        attemptId: data.attemptId,
+        submitted: true,
+        alreadySubmitted: true,
+        showResults: true,
+        rawScore: data.result.rawScore,
+        maxScore: data.result.maxScore,
+        percent: data.result.percent,
+        grade: data.result.grade,
+      });
+    } else if (isClosed(data.status)) {
+      setResult({ attemptId: data.attemptId, submitted: true, autoSubmitted: true });
+    }
+  };
+
   // --- Load the paper -------------------------------------------------------
   React.useEffect(() => {
     if (!slug) return;
@@ -261,7 +343,7 @@ export default function PublicExamAttempt() {
       router.replace(`/quiz/${slug}`);
       return;
     }
-    setSession(stored);
+    const sessionTimer = window.setTimeout(() => setSession(stored), 0);
 
     let active = true;
     publicApi<{ data: PublicAttempt }>(`/public/attempts/${stored.attemptId}`, { token: stored.token })
@@ -283,167 +365,9 @@ export default function PublicExamAttempt() {
 
     return () => {
       active = false;
+      window.clearTimeout(sessionTimer);
     };
   }, [slug, router]);
-
-  const hydrate = (data: PublicAttempt) => {
-    setAttempt(data);
-    setRemaining(data.remainingSec ?? null);
-
-    const initialAnswers: Record<string, number[]> = {};
-    const initialFlags: Record<string, boolean> = {};
-    const initialSaves: Record<string, SaveState> = {};
-
-    const questionsList = Array.isArray(data.questions) ? data.questions : [];
-    for (const q of questionsList) {
-      if (!q || !q.questionVersionId) continue;
-      const positions = q.saved?.positions ?? [];
-      const isFlagged = q.saved?.flagged ?? false;
-      initialAnswers[q.questionVersionId] = positions;
-      initialFlags[q.questionVersionId] = isFlagged;
-      if (positions.length > 0) {
-        initialSaves[q.questionVersionId] = "saved";
-      }
-    }
-
-    setAnswers(initialAnswers);
-    setFlagged(initialFlags);
-    setSaveState(initialSaves);
-
-    if (data.result) {
-      setResult({
-        attemptId: data.attemptId,
-        submitted: true,
-        alreadySubmitted: true,
-        showResults: true,
-        rawScore: data.result.rawScore,
-        maxScore: data.result.maxScore,
-        percent: data.result.percent,
-        grade: data.result.grade,
-      });
-    } else if (isClosed(data.status)) {
-      setResult({ attemptId: data.attemptId, submitted: true, autoSubmitted: true });
-    }
-  };
-
-  // --- Countdown timer ------------------------------------------------------
-  React.useEffect(() => {
-    if (remaining === null || remaining <= 0 || result) return;
-    const interval = setInterval(() => {
-      setRemaining((prev) => {
-        if (prev === null) return null;
-        if (prev <= 1) {
-          clearInterval(interval);
-          void submit(true);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }, [remaining, result]);
-
-  // --- Heartbeat ------------------------------------------------------------
-  React.useEffect(() => {
-    if (!session || result) return;
-    const interval = setInterval(() => {
-      publicApi<{
-        data: {
-          status: string;
-          remainingSec: number;
-          isPaused?: boolean;
-          deadlineAt?: string;
-          message?: { id: string; text: string; sentAt: string } | null;
-        };
-      }>(
-        `/public/attempts/${session.attemptId}/heartbeat`,
-        { method: "POST", token: session.token },
-      )
-        .then((res) => {
-          if (isClosed(res.data.status)) {
-            void submit(true);
-          } else {
-            if (res.data.isPaused || res.data.status === "PAUSED") {
-              setIsPausedByProctor(true);
-            } else if (res.data.status === "IN_PROGRESS") {
-              setIsPausedByProctor(false);
-            }
-            if (typeof res.data.remainingSec === "number") {
-              setRemaining((prev) => (prev === null ? res.data.remainingSec : Math.min(prev, res.data.remainingSec)));
-            }
-            if (res.data.message?.text) {
-              const msgText = String(res.data.message.text).trim();
-              const msgId = String(res.data.message.id || `${res.data.message.sentAt || ""}-${msgText}`);
-              if (!seenMessagesRef.current.has(msgId) && !dismissedMessagesRef.current.has(msgId)) {
-                seenMessagesRef.current.add(msgId);
-                currentProctorMessageIdRef.current = msgId;
-                setProctorMessage(msgText);
-              }
-            }
-          }
-        })
-        .catch(() => {});
-    }, 15000);
-
-    return () => clearInterval(interval);
-  }, [session, result]);
-
-  // --- Answer saving --------------------------------------------------------
-  const enqueueSave = (questionVersionId: string, positions: number[]) => {
-    if (!session) return;
-    setSaveState((prev) => ({ ...prev, [questionVersionId]: "saving" }));
-
-    const previous = chains.current.get(questionVersionId) ?? Promise.resolve();
-    const next = previous
-      .then(async () => {
-        await publicApi(`/public/attempts/${session.attemptId}/answers`, {
-          method: "POST",
-          token: session.token,
-          body: JSON.stringify({
-            questionVersionId,
-            positions,
-            selectedPositions: positions,
-          }),
-        });
-        setSaveState((prev) => ({ ...prev, [questionVersionId]: "saved" }));
-        setNotice(null);
-      })
-      .catch((error) => {
-        setSaveState((prev) => ({ ...prev, [questionVersionId]: "error" }));
-        setNotice(publicErrorMessage(error));
-      });
-
-    chains.current.set(questionVersionId, next);
-  };
-
-  const choose = (q: PublicQuestion, position: number) => {
-    if (result) return;
-    const currentList = answers[q.questionVersionId] ?? [];
-    let next: number[];
-
-    if (q.answerFormat === "MCQ_MULTI") {
-      next = currentList.includes(position)
-        ? currentList.filter((p) => p !== position)
-        : [...currentList, position].sort((a, b) => a - b);
-    } else {
-      next = [position];
-    }
-
-    setAnswers((prev) => ({ ...prev, [q.questionVersionId]: next }));
-    enqueueSave(q.questionVersionId, next);
-  };
-
-  const toggleFlag = (q: PublicQuestion) => {
-    if (!session || result) return;
-    const nextValue = !flagged[q.questionVersionId];
-    setFlagged((prev) => ({ ...prev, [q.questionVersionId]: nextValue }));
-    publicApi(`/public/attempts/${session.attemptId}/flag`, {
-      method: "POST",
-      token: session.token,
-      body: JSON.stringify({ questionVersionId: q.questionVersionId, isFlagged: nextValue }),
-    }).catch(() => {});
-  };
 
   const submit = async (auto = false) => {
     if (!session || submittingRef.current) return;
@@ -473,6 +397,137 @@ export default function PublicExamAttempt() {
     }
   };
 
+  // --- Heartbeat ------------------------------------------------------------
+  React.useEffect(() => {
+    if (!session || result) return;
+    const interval = setInterval(() => {
+      publicApi<{
+        data: {
+          status: string;
+          remainingSec: number;
+          isPaused?: boolean;
+          deadlineAt?: string;
+          tabSwitchCount?: number;
+          tabSwitchLimit?: number;
+          message?: { id: string; text: string; sentAt: string } | null;
+        };
+      }>(
+        `/public/attempts/${session.attemptId}/heartbeat`,
+        { method: "POST", token: session.token },
+      )
+        .then((res) => {
+          if (isClosed(res.data.status)) {
+            void submit(true);
+          } else {
+            if (res.data.isPaused || res.data.status === "PAUSED") {
+              setIsPausedByProctor(true);
+            } else if (res.data.status === "IN_PROGRESS") {
+              setIsPausedByProctor(false);
+            }
+            if (typeof res.data.tabSwitchCount === "number") {
+              tabSwitchesRef.current = res.data.tabSwitchCount;
+              setTabSwitches(res.data.tabSwitchCount);
+            }
+            if (typeof res.data.tabSwitchLimit === "number") {
+              setTabSwitchLimit(res.data.tabSwitchLimit);
+            }
+            if (typeof res.data.remainingSec === "number") {
+              setRemaining((prev) => (prev === null ? res.data.remainingSec : Math.min(prev, res.data.remainingSec)));
+            }
+            if (res.data.message?.text) {
+              const msgText = String(res.data.message.text).trim();
+              const msgId = String(res.data.message.id || `${res.data.message.sentAt || ""}-${msgText}`);
+              if (!seenMessagesRef.current.has(msgId) && !dismissedMessagesRef.current.has(msgId)) {
+                seenMessagesRef.current.add(msgId);
+                currentProctorMessageIdRef.current = msgId;
+                setProctorMessage(msgText);
+              }
+            }
+          }
+        })
+        .catch(() => {});
+    }, 15000);
+
+    return () => clearInterval(interval);
+  }, [session, result]);
+
+  // --- Answer saving --------------------------------------------------------
+  const enqueueSave = (questionVersionId: string, positions: number[], flagOverride?: boolean) => {
+    if (!session || submittingRef.current) return;
+    setSaveState((prev) => ({ ...prev, [questionVersionId]: "saving" }));
+
+    const previous = chains.current.get(questionVersionId) ?? Promise.resolve();
+    const next = previous
+      .then(async () => {
+        await publicApi(`/public/attempts/${session.attemptId}/answers`, {
+          method: "POST",
+          token: session.token,
+          body: JSON.stringify({
+            questionVersionId,
+            positions,
+            selectedPositions: positions,
+            flagged: flagOverride ?? flaggedRef.current[questionVersionId] ?? false,
+          }),
+        });
+        setSaveState((prev) => ({ ...prev, [questionVersionId]: "saved" }));
+        setNotice(null);
+      })
+      .catch((error) => {
+        setSaveState((prev) => ({ ...prev, [questionVersionId]: "error" }));
+        setNotice(publicErrorMessage(error));
+      });
+
+    chains.current.set(questionVersionId, next);
+  };
+
+  const choose = (q: PublicQuestion, position: number) => {
+    if (result || submittingRef.current) return;
+    const currentList = answersRef.current[q.questionVersionId] ?? [];
+    let next: number[];
+
+    if (q.answerFormat === "MCQ_MULTI") {
+      next = currentList.includes(position)
+        ? currentList.filter((p) => p !== position)
+        : [...currentList, position].sort((a, b) => a - b);
+    } else {
+      next = [position];
+    }
+
+    answersRef.current = { ...answersRef.current, [q.questionVersionId]: next };
+    setAnswers(answersRef.current);
+    enqueueSave(q.questionVersionId, next);
+  };
+
+  const toggleFlag = (q: PublicQuestion) => {
+    if (!session || result || submittingRef.current) return;
+    const nextValue = !(flaggedRef.current[q.questionVersionId] ?? false);
+    flaggedRef.current = { ...flaggedRef.current, [q.questionVersionId]: nextValue };
+    setFlagged(flaggedRef.current);
+    enqueueSave(
+      q.questionVersionId,
+      answersRef.current[q.questionVersionId] ?? [],
+      nextValue,
+    );
+  };
+
+  // --- Countdown timer ------------------------------------------------------
+  React.useEffect(() => {
+    if (remaining === null || remaining <= 0 || result) return;
+    const interval = setInterval(() => {
+      setRemaining((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          clearInterval(interval);
+          void submit(true);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [remaining, result]);
+
   // --- Real-time Proctor WebSocket & Instant Broadcasts ---
   React.useEffect(() => {
     if (!attempt?.sittingId || !session || result) return;
@@ -482,7 +537,7 @@ export default function PublicExamAttempt() {
 
     socket.emit("join_sitting", attempt.sittingId);
 
-    const handleBroadcast = (payload: any) => {
+    const handleBroadcast = (payload: BroadcastPayload) => {
       if (payload?.type === "sitting.broadcast" || (payload?.message && (!payload?.sittingId || payload?.sittingId === attempt.sittingId))) {
         const msg = String(payload.message || "").trim();
         if (!msg) return;
@@ -500,7 +555,7 @@ export default function PublicExamAttempt() {
       }
     };
 
-    const handleIntervene = (data: any) => {
+    const handleIntervene = (data: InterventionPayload) => {
       if (data?.attemptId && session?.attemptId && data.attemptId !== session.attemptId) return;
 
       if (data?.action === "MESSAGE") {
@@ -534,13 +589,14 @@ export default function PublicExamAttempt() {
       }
     };
 
-    const handleExtendAll = (data: any) => {
-      if (typeof data?.minutes === "number" && data.minutes > 0) {
-        setRemaining((prev) => (prev !== null ? prev + data.minutes * 60 : data.minutes * 60));
-        const id = `extend-all-${Date.now()}-${data.minutes}`;
+    const handleExtendAll = (data: Pick<InterventionPayload, "minutes">) => {
+      const minutes = data?.minutes;
+      if (typeof minutes === "number" && minutes > 0) {
+        setRemaining((prev) => (prev !== null ? prev + minutes * 60 : minutes * 60));
+        const id = `extend-all-${Date.now()}-${minutes}`;
         if (!seenMessagesRef.current.has(id)) {
           seenMessagesRef.current.add(id);
-          setProctorMessage(`Hall announcement: All candidates have been granted +${data.minutes} extra minutes.`);
+          setProctorMessage(`Hall announcement: All candidates have been granted +${minutes} extra minutes.`);
         }
       }
     };
@@ -562,7 +618,10 @@ export default function PublicExamAttempt() {
   // Auto-vanish countdown timer for broadcast announcements
   React.useEffect(() => {
     if (!broadcastNotice) return;
-    setBroadcastSecondsLeft(broadcastNotice.durationSec);
+    const resetTimer = window.setTimeout(
+      () => setBroadcastSecondsLeft(broadcastNotice.durationSec),
+      0,
+    );
 
     const interval = setInterval(() => {
       setBroadcastSecondsLeft((prev) => {
@@ -575,44 +634,103 @@ export default function PublicExamAttempt() {
       });
     }, 1000);
 
-    return () => clearInterval(interval);
+    return () => {
+      window.clearTimeout(resetTimer);
+      clearInterval(interval);
+    };
   }, [broadcastNotice]);
 
-  // --- Anti-cheat Tab Switch Detection & Violation Reporting ----------------
+  // --- Anti-cheat focus loss: persistent server-side strikes ----------------
   React.useEffect(() => {
-    if (!attempt || !attempt.antiCheatEnabled || submitting || result || loading) return;
+    if (!attempt || !attempt.antiCheatEnabled || submitting || result || loading || !session) return;
+    let disposed = false;
 
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        setTabSwitches((prev) => {
-          const nextCount = prev + 1;
+    const reportFocusLoss = async (): Promise<void> => {
+      const eventTime = Date.now();
+      if (disposed || eventTime - lastFocusLossEventRef.current < 750) return;
+      lastFocusLossEventRef.current = eventTime;
+      if (tabSwitchReportPending.current) {
+        focusLossQueuedRef.current = true;
+        return;
+      }
+      if (submittingRef.current) return;
+      if (tabSwitchesRef.current >= tabSwitchLimit) {
+        setTabWarningModal(tabSwitchLimit);
+        void submit(true);
+        return;
+      }
 
-          if (session) {
-            void publicApi(`/public/attempts/${session.attemptId}/events`, {
-              method: "POST",
-              token: session.token,
-              body: JSON.stringify({ type: "TAB_SWITCH", count: nextCount }),
-            }).catch(() => {});
-          }
+      tabSwitchReportPending.current = true;
+      const previousCount = tabSwitchesRef.current;
+      const nextCount = previousCount + 1;
+      tabSwitchesRef.current = nextCount;
+      setTabSwitches(nextCount);
+      setTabWarningModal(nextCount);
 
-          if (nextCount < tabSwitchLimit) {
-            setTabWarningModal(nextCount);
-          } else {
-            setTabWarningModal(tabSwitchLimit);
-            setTimeout(() => {
-              void submit(true);
-            }, 1800);
-          }
-          return nextCount;
+      try {
+        const res = await publicApi<{
+          data: {
+            tabSwitchCount?: number;
+            tabSwitchLimit?: number;
+            status?: string;
+            autoSubmitted?: boolean;
+          };
+        }>(`/public/attempts/${session.attemptId}/events`, {
+          method: "POST",
+          token: session.token,
+          // A final pagehide/blur request must survive navigation or tab close.
+          keepalive: true,
+          body: JSON.stringify({ type: "TAB_SWITCH" }),
         });
+        if (disposed) return;
+
+        const serverCount = res.data.tabSwitchCount ?? nextCount;
+        const serverLimit = res.data.tabSwitchLimit ?? tabSwitchLimit;
+        tabSwitchesRef.current = serverCount;
+        setTabSwitches(serverCount);
+        setTabWarningModal(serverCount);
+        if (typeof res.data.tabSwitchLimit === "number") setTabSwitchLimit(serverLimit);
+
+        if (res.data.autoSubmitted || res.data.status === "AUTO_SUBMITTED" || serverCount >= serverLimit) {
+          setTabWarningModal(serverLimit);
+          void submit(true);
+        }
+      } catch {
+        if (!disposed) {
+          tabSwitchesRef.current = previousCount;
+          setTabSwitches(previousCount);
+          setTabWarningModal(previousCount > 0 ? previousCount : null);
+        }
+      } finally {
+        tabSwitchReportPending.current = false;
+        if (focusLossQueuedRef.current && !disposed) {
+          focusLossQueuedRef.current = false;
+          void reportFocusLoss();
+        }
       }
     };
 
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    const handleVisibilityChange = () => {
+      if (document.hidden) void reportFocusLoss();
     };
-  }, [attempt?.antiCheatEnabled, submitting, result, loading, session]);
+    const handleWindowBlur = () => void reportFocusLoss();
+    const handlePageHide = () => void reportFocusLoss();
+    const handleFullscreenChange = () => {
+      if (!document.fullscreenElement) void reportFocusLoss();
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("blur", handleWindowBlur);
+    window.addEventListener("pagehide", handlePageHide);
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("blur", handleWindowBlur);
+      window.removeEventListener("pagehide", handlePageHide);
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
+    };
+  }, [attempt?.antiCheatEnabled, submitting, result, loading, session, tabSwitchLimit]);
 
   // --- Security: Block contextmenu, copy/paste, cut, and devtools combos ----
   React.useEffect(() => {
@@ -664,10 +782,14 @@ export default function PublicExamAttempt() {
   };
 
   React.useEffect(() => {
-    setIsFullscreen(getIsFullscreen());
-    return onFullscreenChange((fsActive) => {
+    const initialTimer = window.setTimeout(() => setIsFullscreen(getIsFullscreen()), 0);
+    const unsubscribe = onFullscreenChange((fsActive) => {
       setIsFullscreen(fsActive);
     });
+    return () => {
+      window.clearTimeout(initialTimer);
+      unsubscribe();
+    };
   }, []);
 
   // --- Physical Keyboard listener: Calculator + Quiz Navigation -------------
@@ -811,10 +933,12 @@ export default function PublicExamAttempt() {
   }, [currentSection, currentSectionQuestions, question]);
 
   React.useEffect(() => {
-    if (!loading && !loadError && questions.length > 0 && hasMultipleSections && !hasCheckedIntro.current) {
-      hasCheckedIntro.current = true;
-      setShowMultipleSectionsIntro(true);
+    if (loading || loadError || questions.length === 0 || !hasMultipleSections || hasCheckedIntro.current) {
+      return;
     }
+    hasCheckedIntro.current = true;
+    const introTimer = window.setTimeout(() => setShowMultipleSectionsIntro(true), 0);
+    return () => window.clearTimeout(introTimer);
   }, [loading, loadError, questions.length, hasMultipleSections]);
 
   const handleFinishCurrentSection = React.useCallback(() => {
@@ -831,8 +955,8 @@ export default function PublicExamAttempt() {
 
     setSectionModalData({
       completedSectionTitle: currentSection.title,
-      pendingSections: pending as any,
-      nextSection: nextSec as any,
+      pendingSections: pending,
+      nextSection: nextSec,
     });
   }, [currentSection, completedSectionIds, effectiveSections]);
 
@@ -840,7 +964,7 @@ export default function PublicExamAttempt() {
     if (hasMultipleSections) {
       const pending = effectiveSections.filter((s) => !completedSectionIds.has(s.id));
       if (pending.length > 0) {
-        setShowPendingSectionsWarning(pending as any);
+        setShowPendingSectionsWarning(pending);
         return;
       }
     }
@@ -1487,10 +1611,10 @@ export default function PublicExamAttempt() {
                 <div>
                   <h3 className="font-bold text-base text-gray-900 dark:text-slate-100">
                     {tabWarningModal >= tabSwitchLimit
-                      ? "Quiz Terminated (Infraction 3 of 3)"
-                      : tabWarningModal === 2
-                      ? "Final Warning (Infraction 2 of 3)"
-                      : "Tab Switch Warning (Infraction 1 of 3)"}
+                      ? `Quiz Submitted (Infraction ${tabSwitchLimit} of ${tabSwitchLimit})`
+                      : tabWarningModal === tabSwitchLimit - 1
+                      ? `Final Warning (Infraction ${tabWarningModal} of ${tabSwitchLimit})`
+                      : `Tab Switch Warning (Infraction ${tabWarningModal} of ${tabSwitchLimit})`}
                   </h3>
                   <p className="text-xs text-red-600 dark:text-red-400 font-semibold mt-0.5">
                     Anti-Cheat Focus Violation Detected
@@ -1501,11 +1625,11 @@ export default function PublicExamAttempt() {
               <div className="bg-red-50 dark:bg-red-950/40 p-4 rounded-2xl border border-red-200 dark:border-red-900/60 text-xs text-red-900 dark:text-red-200 leading-relaxed">
                 {tabWarningModal >= tabSwitchLimit ? (
                   <p>
-                    You have exceeded the maximum tab-switch allowance (3 infractions). Your quiz has been automatically submitted for grading and your session has ended.
+                    You have reached the maximum focus-loss allowance ({tabSwitchLimit} infractions). Your quiz has been automatically submitted and further access is locked until an admin grants a retake.
                   </p>
-                ) : tabWarningModal === 2 ? (
+                ) : tabWarningModal === tabSwitchLimit - 1 ? (
                   <p>
-                    <strong>FINAL WARNING:</strong> You navigated away from the quiz window. On your next infraction (3 of 3), your quiz will be <strong>immediately terminated and submitted</strong>.
+                    <strong>FINAL WARNING:</strong> You navigated away from the quiz window. On your next infraction ({tabSwitchLimit} of {tabSwitchLimit}), your quiz will be <strong>automatically submitted and locked</strong>.
                   </p>
                 ) : (
                   <p>

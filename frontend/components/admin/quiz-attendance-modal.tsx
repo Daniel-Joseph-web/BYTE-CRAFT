@@ -2,8 +2,9 @@
 
 import * as React from "react";
 import Image from "next/image";
-import { Printer, X, Loader2, CheckCircle2, UserCheck, AlertCircle } from "lucide-react";
+import { Printer, X, Loader2, AlertCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { errMessage } from "@/components/admin/ui";
 import { apiClient } from "@/lib/apiClient";
 import { fmtDateTime } from "@/lib/format";
 
@@ -11,7 +12,7 @@ interface AttendanceRecord {
   sitting: {
     id: string;
     startsAt: string;
-    endsAt: string;
+    endsAt: string | null;
     status: string;
     venue: string;
     courseCode: string;
@@ -40,6 +41,48 @@ interface AttendanceRecord {
   }[];
 }
 
+interface AttendanceAttendee {
+  sn?: number;
+  studentId?: string;
+  candidateCode?: string;
+  names?: string;
+  seatLabel?: string;
+  seatNumber?: string;
+  isPresent?: boolean;
+  attemptStatus?: string;
+  startedAt?: string | null;
+  submittedAt?: string | null;
+  ipAddress?: string;
+}
+
+interface AttendanceApiData {
+  sitting?: AttendanceRecord["sitting"];
+  sittingId?: string;
+  startsAt?: string;
+  endsAt?: string | null;
+  status?: string;
+  venue?: string;
+  courseCode?: string;
+  courseTitle?: string;
+  examTitle?: string;
+  sessionName?: string;
+  session?: string;
+  lead?: string;
+  invigilators?: Array<string | { names?: string; id?: string }>;
+  summary?: AttendanceRecord["summary"];
+  totalRegistered?: number;
+  presentCount?: number;
+  absentCount?: number;
+  inProgressCount?: number;
+  completedCount?: number;
+  attendees?: AttendanceAttendee[];
+  candidates?: AttendanceRecord["candidates"];
+}
+
+type AttendanceApiResponse = AttendanceApiData & {
+  data?: AttendanceApiData | null;
+};
+
 interface ExamAttendanceModalProps {
   sittingId: string;
   onClose: () => void;
@@ -52,65 +95,74 @@ export function ExamAttendanceModal({ sittingId, onClose }: ExamAttendanceModalP
 
   React.useEffect(() => {
     let active = true;
-    setLoading(true);
-    setError(null);
+    const initialLoad = window.setTimeout(() => {
+      setLoading(true);
+      setError(null);
 
-    apiClient<any>(`/admin/schedule/${sittingId}/attendance`)
-      .then((res: any) => {
-        if (!active) return;
-        const raw = res?.data || res;
-        if (!raw) {
-          setError("No attendance data returned from server");
-          return;
-        }
+      void apiClient<AttendanceApiResponse>(`/admin/schedule/${sittingId}/attendance`)
+        .then((res) => {
+          if (!active) return;
+          const raw = res.data ?? res;
+          if (!raw) {
+            setError("No attendance data returned from server");
+            return;
+          }
+          const attendees = raw.attendees ?? [];
 
-        const sitting = raw.sitting || {
-          id: raw.sittingId || sittingId,
-          startsAt: raw.startsAt || new Date().toISOString(),
-          endsAt: raw.endsAt || new Date().toISOString(),
-          status: raw.status || "SCHEDULED",
-          venue: raw.venue || "CBT Centre",
-          courseCode: raw.courseCode || "QUIZ",
-          courseTitle: raw.courseTitle || raw.examTitle || "Quiz",
-          session: raw.sessionName || raw.session || "Current period",
-          lead: raw.lead || "Quiz Owner",
-          invigilators: Array.isArray(raw.invigilators)
-            ? raw.invigilators.map((i: any) => (typeof i === "string" ? i : i.names || i.id || ""))
-            : [],
-        };
+          const sitting = raw.sitting || {
+            id: raw.sittingId || sittingId,
+            startsAt: raw.startsAt || new Date().toISOString(),
+            endsAt: raw.endsAt ?? null,
+            status: raw.status || "SCHEDULED",
+            venue: raw.venue || "CBT Centre",
+            courseCode: raw.courseCode || "QUIZ",
+            courseTitle: raw.courseTitle || raw.examTitle || "Quiz",
+            session: raw.sessionName || raw.session || "Current period",
+            lead: raw.lead || "Quiz Owner",
+            invigilators: raw.invigilators?.map((i) =>
+              typeof i === "string" ? i : i.names || i.id || "",
+            ) ?? [],
+          };
 
-        const summary = raw.summary || {
-          totalRegistered: raw.totalRegistered || (raw.attendees || []).length,
-          presentCount: raw.presentCount || (raw.attendees || []).filter((a: any) => a.isPresent).length,
-          absentCount: raw.absentCount || Math.max(0, (raw.attendees || []).length - ((raw.attendees || []).filter((a: any) => a.isPresent).length)),
-          inProgressCount: (raw.attendees || []).filter((a: any) => a.attemptStatus === "IN_PROGRESS").length,
-          completedCount: (raw.attendees || []).filter((a: any) => a.attemptStatus === "SUBMITTED" || a.attemptStatus === "COMPLETED").length,
-        };
+          const summary = raw.summary || {
+            totalRegistered: raw.totalRegistered || attendees.length,
+            presentCount: raw.presentCount || attendees.filter((a) => a.isPresent).length,
+            absentCount: raw.absentCount || Math.max(
+              0,
+              attendees.length - attendees.filter((a) => a.isPresent).length,
+            ),
+            inProgressCount: attendees.filter((a) => a.attemptStatus === "IN_PROGRESS").length,
+            completedCount: attendees.filter((a) =>
+              a.attemptStatus === "SUBMITTED" || a.attemptStatus === "COMPLETED",
+            ).length,
+          };
 
-        const candidates = raw.candidates || (raw.attendees || []).map((a: any, idx: number) => ({
-          sn: a.sn || idx + 1,
-          studentId: a.studentId,
-          candidateCode: a.candidateCode || "—",
-          names: a.names,
-          seatNumber: a.seatLabel || a.seatNumber,
-          status: a.isPresent ? "PRESENT" : "ABSENT",
-          startedAt: a.startedAt,
-          submittedAt: a.submittedAt,
-          ipAddress: a.ipAddress,
-        }));
+          const candidates = raw.candidates || attendees.map((a, idx) => ({
+            sn: a.sn || idx + 1,
+            studentId: a.studentId ?? "",
+            candidateCode: a.candidateCode || "—",
+            names: a.names ?? "Candidate",
+            seatNumber: a.seatLabel || a.seatNumber,
+            status: a.isPresent ? "PRESENT" as const : "ABSENT" as const,
+            startedAt: a.startedAt ?? null,
+            submittedAt: a.submittedAt ?? null,
+            ipAddress: a.ipAddress,
+          }));
 
-        setData({ sitting, summary, candidates });
-      })
-      .catch((err: any) => {
-        if (!active) return;
-        setError(err.message || "Failed to load quiz attendance data");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+          setData({ sitting, summary, candidates });
+        })
+        .catch((err: unknown) => {
+          if (!active) return;
+          setError(errMessage(err, "Failed to load quiz attendance data"));
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+    }, 0);
 
     return () => {
       active = false;
+      window.clearTimeout(initialLoad);
     };
   }, [sittingId]);
 

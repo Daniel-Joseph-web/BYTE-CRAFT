@@ -113,14 +113,14 @@ export default function StudentDashboard() {
 
   // Pop up notifications immediately upon login, then remember dismissal for the session
   React.useEffect(() => {
-    if (data?.notifications && data.notifications.length > 0) {
-      try {
-        const seen = sessionStorage.getItem("cbt_seen_login_notice");
-        if (!seen) {
-          setShowLoginNotice(true);
-        }
-      } catch {}
+    if (!data?.notifications?.length) return;
+    try {
+      if (sessionStorage.getItem("cbt_seen_login_notice")) return;
+    } catch {
+      return;
     }
+    const timer = window.setTimeout(() => setShowLoginNotice(true), 0);
+    return () => window.clearTimeout(timer);
   }, [data?.notifications]);
 
   const handleDismissNotice = () => {

@@ -54,9 +54,8 @@ export function useNotifications() {
   // Last-write-wins: an older in-flight poll must not overwrite a newer result.
   const seq = useRef(0);
 
-  const load = useCallback(async (quiet = false) => {
+  const load = useCallback(async () => {
     const id = ++seq.current;
-    if (!quiet) setLoading(true);
     try {
       const res = await apiClient<NotificationResponse>(`/notifications?limit=${LIMIT}`);
       if (id !== seq.current) return;
@@ -71,20 +70,25 @@ export function useNotifications() {
     }
   }, []);
 
+  const reload = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true);
+    await load();
+  }, [load]);
+
   useEffect(() => {
-    void load();
+    const initialLoad = window.setTimeout(() => void load(), 0);
 
     const isVisible = () => {
-      const doc = document as any;
+      const doc = document as Document & { webkitVisibilityState?: Document["visibilityState"] };
       return (doc.visibilityState ?? doc.webkitVisibilityState ?? "visible") === "visible";
     };
 
     const tick = () => {
-      if (isVisible()) void load(true);
+      if (isVisible()) void load();
     };
-    const onFocus = () => void load(true);
+    const onFocus = () => void load();
     const onVisibility = () => {
-      if (isVisible()) void load(true);
+      if (isVisible()) void load();
     };
 
     const timer = window.setInterval(tick, POLL_MS);
@@ -92,6 +96,7 @@ export function useNotifications() {
     document.addEventListener("visibilitychange", onVisibility);
     document.addEventListener("webkitvisibilitychange", onVisibility);
     return () => {
+      window.clearTimeout(initialLoad);
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -101,7 +106,7 @@ export function useNotifications() {
 
   // Instantly refresh notifications when receiving real-time event from WebSocket
   useRealtimeEvent("notification", () => {
-    void load(true);
+    void load();
   });
 
   const markRead = useCallback(
@@ -117,7 +122,7 @@ export function useNotifications() {
       try {
         await apiClient(`/notifications/${id}/read`, { method: "POST" });
       } catch {
-        void load(true);
+        void load();
       }
     },
     [items, load],
@@ -133,9 +138,9 @@ export function useNotifications() {
     try {
       await apiClient("/notifications/read-all", { method: "POST" });
     } catch {
-      void load(true);
+      void load();
     }
   }, [unread, load]);
 
-  return { items, unread, loading, error, reload: load, markRead, markAllRead };
+  return { items, unread, loading, error, reload, markRead, markAllRead };
 }

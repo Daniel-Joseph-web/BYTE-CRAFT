@@ -1,4 +1,4 @@
-import { parseDateSafe } from "./browser";
+import { parseDateSafe, saveBlob } from "./browser";
 
 const TZ = "Africa/Lagos";
 
@@ -136,10 +136,7 @@ export function parseCsv(text: string): string[][] {
 export function downloadText(filename: string, text: string, mime = "text/csv;charset=utf-8") {
   const blob = new Blob(["\uFEFF" + text], { type: mime });
   // Cross-browser download support (including legacy IE/Edge if window.navigator.msSaveBlob exists)
-  if (typeof window !== "undefined" && (window.navigator as any).msSaveBlob) {
-    (window.navigator as any).msSaveBlob(blob, filename);
-    return;
-  }
+  if (saveBlob(blob, filename)) return;
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

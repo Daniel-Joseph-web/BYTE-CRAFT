@@ -192,6 +192,8 @@ export interface PublicAttempt {
   questionCount: number;
   totalMarks: number;
   antiCheatEnabled?: boolean;
+  tabSwitchCount?: number;
+  tabSwitchLimit?: number;
   sections?: PublicExamSection[];
   exam: PublicExamMeta;
   questions: PublicQuestion[];

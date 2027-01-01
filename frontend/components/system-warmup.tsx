@@ -21,8 +21,11 @@ export function SystemWarmup() {
 
     // Run after idle/mount
     if (typeof window !== "undefined") {
-      if ("requestIdleCallback" in window) {
-        (window as any).requestIdleCallback(warmUp);
+      const idleWindow = window as Window & {
+        requestIdleCallback?: (callback: () => void) => number;
+      };
+      if (idleWindow.requestIdleCallback) {
+        idleWindow.requestIdleCallback(warmUp);
       } else {
         setTimeout(warmUp, 1000);
       }

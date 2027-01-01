@@ -6,10 +6,23 @@ import { z } from 'zod';
 import { prisma } from '../../lib/prisma';
 import { Errors } from '../../lib/errors';
 import { uuidParam, blankToUndef } from '../../lib/http';
+import {
+  attemptClosureReason,
+  attemptDeadline,
+  effectiveAttemptDeadline,
+  sittingCloseForAttempt,
+  isActiveAttemptStatus,
+  isCompletedAttemptStatus,
+  resolveAttemptAccess,
+  isSittingPastClose,
+  resolveRetakePolicy,
+  resolveInfractionPolicy,
+} from '../../lib/exam-policy';
 import { mediaUrl, mediaView } from '../../lib/media';
 import { publishRealtimeEvent } from '../../lib/realtime';
 import { bearerToken, signAttemptToken, verifyAttemptToken } from './attempt-token';
-import { readSelectedPositions, scoreAttempt } from './scoring';
+import { readSelectedPositions, scoreAttempt, handleClosedAttemptError, type ScoreSummary } from './scoring';
+import { recordTabSwitchViolation, recordAttemptClientEvent, InfractionPolicy } from './attempt-security';
 
 const startSchema = z.object({
   name: z.string().trim().min(2, 'Enter your full name.').max(120),
@@ -56,20 +69,36 @@ const settingsOf = (exam: { settings: Prisma.JsonValue }) =>
 const boolSetting = (settings: Record<string, unknown>, key: string, fallback: boolean) =>
   typeof settings[key] === 'boolean' ? (settings[key] as boolean) : fallback;
 
-function windowState(exam: { publicOpensAt: Date | null; publicClosesAt: Date | null; sittings?: { status: string; startsAt: Date; endsAt: Date }[] }, now = new Date()) {
-  const hasLiveOrScheduledSitting = exam.sittings?.some((s) => s.status === 'OPEN' || s.status === 'SCHEDULED');
-  if (hasLiveOrScheduledSitting) return 'OPEN' as const;
+type PublicDbClient = Prisma.TransactionClient | typeof prisma;
 
-  const hasAllClosedSittings = exam.sittings && exam.sittings.length > 0 && exam.sittings.every((s) => s.status === 'CLOSED' || s.status === 'CANCELLED');
-  if (hasAllClosedSittings) return 'CLOSED' as const;
+const infractionPolicy = (exam: { settings: Prisma.JsonValue }): InfractionPolicy =>
+  resolveInfractionPolicy(settingsOf(exam));
 
-  if (exam.publicClosesAt && now > exam.publicClosesAt) {
-    return 'CLOSED' as const;
-  }
+function windowState(exam: { publicOpensAt: Date | null; publicClosesAt: Date | null; sittings?: { status: string; startsAt: Date; endsAt: Date | null }[] }, now = new Date()) {
+  const sittings = exam.sittings ?? [];
+  const isClosedSitting = (s: { status: string; endsAt: Date | null }) =>
+    s.status === 'CLOSED' || s.status === 'CANCELLED' || isSittingPastClose(s.endsAt, now);
+
+  // Exam-level dates are the outer public-window boundary. Sitting dates can
+  // narrow it, but must not accidentally make a closed exam available again.
+  if (exam.publicClosesAt && now >= exam.publicClosesAt) return 'CLOSED' as const;
   if (exam.publicOpensAt) {
     const buffered = new Date(exam.publicOpensAt.getTime() - 15 * 60_000);
     if (now < buffered) return 'NOT_OPEN' as const;
   }
+
+  const available = sittings.filter((s) => !isClosedSitting(s));
+  const hasCurrentSitting = available.some((s) =>
+    (s.status === 'OPEN' || s.status === 'SCHEDULED') && s.startsAt <= now,
+  );
+  if (hasCurrentSitting) return 'OPEN' as const;
+
+  const hasFutureSitting = available.some((s) =>
+    (s.status === 'OPEN' || s.status === 'SCHEDULED') && s.startsAt > now,
+  );
+  if (hasFutureSitting) return 'NOT_OPEN' as const;
+
+  if (sittings.length > 0 && sittings.every(isClosedSitting)) return 'CLOSED' as const;
   return 'OPEN' as const;
 }
 
@@ -275,11 +304,14 @@ const presentPaper = (attempt: AttemptWithPaper) => {
   });
 };
 
-const remainingSec = (attempt: { deadlineAt: Date | null }) =>
-  attempt.deadlineAt ? Math.max(0, Math.floor((attempt.deadlineAt.getTime() - Date.now()) / 1000)) : null;
+const remainingSec = (attempt: { deadlineAt: Date | null; sitting: Parameters<typeof sittingCloseForAttempt>[0] }) => {
+  const deadline = effectiveAttemptDeadline(attempt.deadlineAt, sittingCloseForAttempt(attempt.sitting));
+  return deadline ? Math.max(0, Math.floor((deadline.getTime() - Date.now()) / 1000)) : null;
+};
 
 const attemptResponse = (attempt: AttemptWithPaper, token: string) => {
   const settings = settingsOf(attempt.sitting.exam);
+  const policy = infractionPolicy(attempt.sitting.exam);
   const current = attempt.results[0];
   // `showResults` hides the score from the candidate; the attempt token would
   // otherwise let them read it straight from this response.
@@ -309,12 +341,14 @@ const attemptResponse = (attempt: AttemptWithPaper, token: string) => {
     token,
     status: attempt.status,
     startedAt: attempt.startedAt,
-    deadlineAt: attempt.deadlineAt,
+    deadlineAt: effectiveAttemptDeadline(attempt.deadlineAt, sittingCloseForAttempt(attempt.sitting)),
     remainingSec: remainingSec(attempt),
     questionCount: attempt.questionCount,
     totalMarks: Number(attempt.totalMarks),
     exam: examMeta(attempt.sitting.exam),
-    antiCheatEnabled: boolSetting(settings, 'antiCheatEnabled', true),
+    antiCheatEnabled: policy.antiCheatEnabled,
+    tabSwitchCount: attempt.tabSwitchCount ?? 0,
+    tabSwitchLimit: policy.tabSwitchLimit,
     sections,
     questions: presentPaper(attempt),
     result:
@@ -345,24 +379,35 @@ async function authorisedAttempt(req: Request) {
   return attempt;
 }
 
-function tokenTtl(attempt: { deadlineAt: Date | null }) {
-  if (!attempt.deadlineAt) return 4 * 60 * 60;
-  return Math.max(60 * 60, Math.ceil((attempt.deadlineAt.getTime() - Date.now()) / 1000) + 30 * 60);
+function tokenTtl(attempt: { deadlineAt: Date | null; sitting: Parameters<typeof sittingCloseForAttempt>[0] }) {
+  const deadline = effectiveAttemptDeadline(attempt.deadlineAt, sittingCloseForAttempt(attempt.sitting));
+  if (!deadline) return 4 * 60 * 60;
+  return Math.max(60 * 60, Math.ceil((deadline.getTime() - Date.now()) / 1000) + 30 * 60);
 }
 
-async function resumeOrCreateSitting(exam: ExamMeta) {
-  const activeSitting = exam.sittings.find((s) => s.status === 'OPEN') || exam.sittings[0];
+async function resumeOrCreateSitting(exam: ExamMeta, client: PublicDbClient = prisma) {
+  const now = new Date();
+  // Re-read after the advisory lock; the exam payload may have been loaded
+  // before another first-time candidate created the hidden sitting.
+  const currentSittings = await client.sitting.findMany({
+    where: { examId: exam.id, isPublic: true, status: { not: 'CANCELLED' } },
+    orderBy: { createdAt: 'desc' },
+  });
+  const available = currentSittings.filter((s) =>
+    (s.status === 'OPEN' || s.status === 'SCHEDULED') &&
+    !isSittingPastClose(sittingCloseForAttempt({ ...s, exam }), now),
+  );
+  const activeSitting =
+    available.find((s) => s.startsAt <= now) || available[0];
   if (activeSitting) return activeSitting;
   // Should have been created at publish time; this keeps older public exams
   // (published before the hidden sitting existed) working.
-  const settings = settingsOf(exam);
   const durationMin = exam.durationMin ?? 60;
-  const now = new Date();
-  return prisma.sitting.create({
+  return client.sitting.create({
     data: {
       examId: exam.id,
       startsAt: now,
-      endsAt: exam.publicClosesAt ?? new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000),
+      endsAt: exam.publicClosesAt,
       durationMin,
       timerMode: 'PER_STUDENT_START',
       lateGraceMin: 0,
@@ -380,7 +425,13 @@ async function resumeOrCreateSitting(exam: ExamMeta) {
   });
 }
 
-async function createAttempt(exam: ExamMeta, sittingId: string, studentId: string, guestEmail: string | null) {
+async function createAttempt(
+  exam: ExamMeta,
+  sitting: { id: string; endsAt: Date | null },
+  studentId: string,
+  guestEmail: string | null,
+) {
+  const sittingId = sitting.id;
   const settings = settingsOf(exam);
   const shuffleQuestions = boolSetting(settings, 'shuffleQuestions', true);
   const shuffleOptions = boolSetting(settings, 'shuffleOptions', true);
@@ -426,43 +477,247 @@ async function createAttempt(exam: ExamMeta, sittingId: string, studentId: strin
   }
 
   const totalMarks = Math.max(1, planned.reduce((sum, question) => sum + question.marks, 0));
-  const now = new Date();
-  const durationMin = exam.durationMin ?? 60;
-  const deadline = new Date(now.getTime() + durationMin * 60 * 1000);
-  const cappedDeadline = exam.publicClosesAt && exam.publicClosesAt < deadline ? exam.publicClosesAt : deadline;
-
-  const previousCount = await prisma.attempt.count({ where: { sittingId, studentId } });
-
-  const attempt = await prisma.$transaction(async (tx) => {
-    const created = await tx.attempt.create({
-      data: {
-        sittingId,
-        studentId,
-        guestEmail,
-        attemptNo: previousCount + 1,
-        status: 'IN_PROGRESS',
-        startedAt: now,
-        deadlineAt: cappedDeadline,
-        questionCount: planned.length,
-        totalMarks: new Prisma.Decimal(totalMarks),
-        ipStart: null,
-        questions: {
-          create: planned.map((question, position) => ({
-            position,
-            questionVersionId: question.versionId,
-            sectionId: question.sectionId,
-            weightedMarks: new Prisma.Decimal(question.marks),
-            optionOrder: question.optionOrder,
-          })),
+  const result = await prisma.$transaction(async (tx) => {
+    // Keep the same lock order as internal starts, grants, and schedule updates:
+    // sitting -> exam -> attempt. Re-read both rows after locking so a concurrent
+    // close or schedule change cannot leave a new attempt in a closed window.
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${sittingId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM exams WHERE id = ${exam.id} FOR UPDATE`;
+    const current = await tx.sitting.findUnique({
+      where: { id: sittingId },
+      select: {
+        id: true,
+        status: true,
+        startsAt: true,
+        endsAt: true,
+        durationMin: true,
+        isPublic: true,
+        exam: {
+          select: {
+            id: true,
+            status: true,
+            settings: true,
+            durationMin: true,
+            publicOpensAt: true,
+            publicClosesAt: true,
+            audience: true,
+          },
         },
       },
-      include: attemptInclude,
     });
+    if (!current || current.exam.id !== exam.id) throw Errors.notFound('Sitting');
 
-    return created;
+    const identity: Prisma.AttemptWhereInput[] = [
+      { studentId },
+      ...(guestEmail ? [{ guestEmail }] : []),
+    ];
+    const examAttemptsWhere: Prisma.AttemptWhereInput = {
+      sitting: { examId: exam.id },
+      OR: identity,
+    };
+    const activeWhere: Prisma.AttemptWhereInput = {
+      ...examAttemptsWhere,
+      status: { in: ['IN_PROGRESS', 'PAUSED'] },
+    };
+    const activeOrder = [{ createdAt: 'desc' as const }, { attemptNo: 'desc' as const }];
+    let activeAttempts = await tx.attempt.findMany({
+      where: activeWhere,
+      include: attemptInclude,
+      orderBy: activeOrder,
+    });
+    const activeNow = new Date();
+
+    // Submits lock attempt rows rather than sittings. Lock every active row and
+    // re-read it before closure/resume decisions so a concurrent final submit
+    // cannot leave this transaction returning a stale active paper.
+    for (let index = 0; index < activeAttempts.length; index += 1) {
+      const attemptId = activeAttempts[index].id;
+      await tx.$queryRaw`SELECT id FROM attempts WHERE id = ${attemptId} FOR UPDATE`;
+      const locked = await tx.attempt.findUnique({ where: { id: attemptId }, include: attemptInclude });
+      if (locked) activeAttempts[index] = locked;
+    }
+
+    // Reconcile every active row for this identity across the exam. This covers
+    // expired timers, the exam-wide public close, manual sitting closure, and a
+    // persisted focus-limit strike before deciding whether to resume or retake.
+    for (const candidate of activeAttempts) {
+      const policy = infractionPolicy(candidate.sitting.exam);
+      const closure = attemptClosureReason(candidate, candidate.sitting, policy, activeNow);
+      if (!closure) continue;
+      try {
+        await scoreAttempt(tx, candidate.id, {
+          auto: true,
+          endedReason: closure,
+          policy,
+        });
+      } catch (error) {
+        await handleClosedAttemptError(error, tx, candidate.id);
+      }
+    }
+
+    activeAttempts = await tx.attempt.findMany({
+      where: activeWhere,
+      include: attemptInclude,
+      orderBy: activeOrder,
+    });
+    const active = activeAttempts.find((candidate) =>
+      attemptClosureReason(
+        candidate,
+        candidate.sitting,
+        infractionPolicy(candidate.sitting.exam),
+        new Date(),
+      ) === null,
+    );
+    if (active) {
+      return { attempt: active, totalMarks: Number(active.totalMarks), resumed: true };
+    }
+
+    const attempts = await tx.attempt.findMany({
+      where: examAttemptsWhere,
+      orderBy: activeOrder,
+      select: {
+        id: true,
+        status: true,
+        attemptNo: true,
+        retakeGrantedAt: true,
+        tabSwitchCount: true,
+      },
+    });
+    const startedAttempts = attempts.filter((attempt) => attempt.status !== 'NOT_STARTED');
+    const latest = startedAttempts[0];
+    if (latest && !isCompletedAttemptStatus(latest.status)) {
+      throw Errors.conflict('ATTEMPT_NOT_ACTIVE', 'This attempt is no longer active.');
+    }
+    if (latest) {
+      const currentExam = current.exam;
+      const access = resolveAttemptAccess(
+        latest,
+        resolveRetakePolicy(currentExam.settings),
+        infractionPolicy(currentExam),
+        startedAttempts.length,
+      );
+      if (!access.allowed) {
+        if (access.reason === 'FOCUS_LOSS_RETAKE_REQUIRED') {
+          throw Errors.conflict(
+            'FOCUS_LOSS_RETAKE_REQUIRED',
+            'The focus-loss limit was reached. Contact the administrator for a retake.',
+          );
+        }
+        if (access.reason === 'MAX_ATTEMPTS') {
+          throw Errors.conflict('MAX_ATTEMPTS', `This exam allows ${resolveRetakePolicy(currentExam.settings).maxAttempts} attempt(s).`);
+        }
+        throw Errors.conflict('ALREADY_TAKEN', 'This email has already taken this exam.');
+      }
+    }
+
+    // An active attempt in another sitting may have been resumed above. If we
+    // are creating a new attempt, the selected sitting and exam must still be
+    // open at the committed, locked state.
+    const currentNow = new Date();
+    const currentClose = sittingCloseForAttempt(current);
+    if (current.status !== 'OPEN' && current.status !== 'SCHEDULED') {
+      throw Errors.conflict('EXAM_CLOSED', 'This examination has closed.');
+    }
+    if (current.startsAt > currentNow) {
+      throw Errors.conflict('EXAM_NOT_OPEN', 'This examination has not opened yet.', {
+        opensAt: current.startsAt,
+      });
+    }
+    if (isSittingPastClose(currentClose, currentNow)) {
+      throw Errors.conflict('EXAM_CLOSED', 'This examination has closed.', {
+        closesAt: currentClose,
+      });
+    }
+    if (current.exam.status !== 'APPROVED' && current.exam.status !== 'LOCKED') {
+      throw Errors.conflict('EXAM_NOT_SCHEDULED', 'This examination is not available.');
+    }
+    if (current.exam.publicOpensAt) {
+      const buffered = new Date(current.exam.publicOpensAt.getTime() - 15 * 60_000);
+      if (currentNow < buffered) {
+        throw Errors.conflict('EXAM_NOT_OPEN', 'This examination has not opened yet.', {
+          opensAt: current.exam.publicOpensAt,
+        });
+      }
+    }
+
+    const previousAttempt = await tx.attempt.findFirst({
+      where: { sittingId, OR: identity, status: { not: 'NOT_STARTED' } },
+      select: { attemptNo: true },
+      orderBy: { attemptNo: 'desc' },
+    });
+    const nextAttemptNo = (previousAttempt?.attemptNo ?? 0) + 1;
+    const placeholder = await tx.attempt.findFirst({
+      where: { sittingId, OR: identity, attemptNo: nextAttemptNo, status: 'NOT_STARTED' },
+      select: { id: true, _count: { select: { questions: true, answers: true, results: true } } },
+    });
+    if (placeholder && Object.values(placeholder._count).some((count) => count > 0)) {
+      throw Errors.conflict(
+        'INVALID_NOT_STARTED_ATTEMPT',
+        'A not-started row already contains exam data. Contact an administrator before starting.',
+      );
+    }
+
+    const deadlineAt = attemptDeadline(
+      currentNow,
+      current.durationMin ?? current.exam.durationMin ?? 60,
+      currentClose,
+    );
+    const questionData = planned.map((question, position) => ({
+      position,
+      questionVersionId: question.versionId,
+      sectionId: question.sectionId,
+      weightedMarks: new Prisma.Decimal(question.marks),
+      optionOrder: question.optionOrder,
+    }));
+    const attemptValues = {
+      attemptNo: nextAttemptNo,
+      status: 'IN_PROGRESS' as const,
+      startedAt: currentNow,
+      deadlineAt,
+      questionCount: planned.length,
+      totalMarks: new Prisma.Decimal(totalMarks),
+      ipStart: null,
+      guestEmail,
+    };
+
+    let created;
+    if (placeholder) {
+      await tx.attempt.update({
+        where: { id: placeholder.id },
+        data: {
+          ...attemptValues,
+          submittedAt: null,
+          endedReason: null,
+          extraMinutes: 0,
+          pausedAt: null,
+          pausedTotalSec: 0,
+          tabSwitchCount: 0,
+          retakeGrantedAt: null,
+          lastSyncSeq: BigInt(0),
+          version: 0,
+        },
+      });
+      await tx.attemptQuestion.createMany({
+        data: questionData.map((question) => ({ ...question, attemptId: placeholder.id })),
+      });
+      created = await tx.attempt.findUnique({ where: { id: placeholder.id }, include: attemptInclude });
+      if (!created) throw Errors.notFound('Attempt');
+    } else {
+      created = await tx.attempt.create({
+        data: {
+          ...attemptValues,
+          sittingId,
+          studentId,
+          questions: { create: questionData },
+        },
+        include: attemptInclude,
+      });
+    }
+
+    return { attempt: created, totalMarks, resumed: false };
   }, { timeout: 30000, maxWait: 10000 });
 
-  return { attempt, totalMarks };
+  return result;
 }
 
 function shuffle<T>(items: T[]): T[] {
@@ -543,72 +798,54 @@ export const startPublicAttempt = async (req: Request, res: Response) => {
   }
 
   const email = body.email?.toLowerCase();
-
-  if (email) {
-    const submitted = await prisma.attempt.findFirst({
-      where: {
-        guestEmail: email,
-        sitting: { examId: exam.id },
-        status: { in: ['SUBMITTED', 'AUTO_SUBMITTED', 'TERMINATED', 'EXPIRED'] },
-      },
-      select: { id: true },
-    });
-    if (submitted) {
-      throw Errors.conflict('ALREADY_TAKEN', 'This email has already taken this exam.');
+  // Serialize first-time guest recovery and hidden-sitting selection. The
+  // attempt itself is created later under sitting -> exam row locks.
+  const { guest, sitting } = await prisma.$transaction(async (tx) => {
+    if (email) {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(731942, hashtext(${email}))`;
     }
-
-    // A reload before submitting resumes the same attempt rather than burning
-    // a second one (the token is only held in the candidate's browser).
-    const resume = await prisma.attempt.findFirst({
-      where: {
-        guestEmail: email,
-        sitting: { examId: exam.id },
-        status: { in: ['IN_PROGRESS', 'PAUSED'] },
-      },
-      include: attemptInclude,
-      orderBy: { createdAt: 'desc' },
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(731943, hashtext(${exam.id}))`;
+    const guest = await resolveGuest(body.name, email, tx);
+    const sitting = await resumeOrCreateSitting(exam, tx);
+    return { guest, sitting };
+  }, { timeout: 30000, maxWait: 10000 });
+  const sittingNow = new Date();
+  if (sitting.startsAt > sittingNow) {
+    throw Errors.conflict('EXAM_NOT_OPEN', 'This examination has not opened yet.', {
+      opensAt: sitting.startsAt,
     });
-    if (resume) {
-      const token = signAttemptToken(resume.id, resume.studentId, tokenTtl(resume));
-      return res.json({ data: attemptResponse(resume, token) });
-    }
+  }
+  const sittingClose = sittingCloseForAttempt({ ...sitting, exam });
+  if (isSittingPastClose(sittingClose, sittingNow)) {
+    throw Errors.conflict('EXAM_CLOSED', 'This examination has closed.', {
+      closesAt: sittingClose,
+    });
   }
 
-  const settings = settingsOf(exam);
-  const allowRetake = boolSetting(settings, 'allowRetake', false);
-  const maxAttempts = typeof settings.maxAttempts === 'number' ? settings.maxAttempts : 1;
+  const { attempt, resumed } = await createAttempt(exam, sitting, guest.id, email ?? null);
+  const token = signAttemptToken(attempt.id, attempt.studentId, tokenTtl(attempt));
 
-  const guest = await resolveGuest(body.name, email);
-  const sitting = await resumeOrCreateSitting(exam);
-
-  if (!allowRetake && email) {
-    const taken = await prisma.attempt.count({
-      where: {
-        sittingId: sitting.id,
-        studentId: guest.id,
-        status: { in: ['SUBMITTED', 'AUTO_SUBMITTED'] },
-      },
-    });
-    if (taken > 0) {
-      throw Errors.conflict('ALREADY_TAKEN', 'This email has already taken this exam.');
-    }
-  }
-  if (allowRetake) {
-    const taken = await prisma.attempt.count({ where: { sittingId: sitting.id, studentId: guest.id } });
-    if (taken >= maxAttempts) {
-      throw Errors.conflict('MAX_ATTEMPTS', `This exam allows ${maxAttempts} attempt(s).`);
-    }
-  }
-
-  const { attempt } = await createAttempt(exam, sitting.id, guest.id, email ?? null);
-  const token = signAttemptToken(attempt.id, guest.id, tokenTtl(attempt));
-
-  res.status(201).json({ data: attemptResponse(attempt, token) });
+  res.status(resumed ? 200 : 201).json({ data: attemptResponse(attempt, token) });
 };
 
-async function resolveGuest(name: string, email?: string) {
+async function resolveGuest(name: string, email?: string, client: PublicDbClient = prisma) {
   if (email) {
-    const existing = await prisma.user.findFirst({
+    // A guest whose email conflicts with a real account is stored with a null
+    // user email. Recover that guest through the email saved on the attempt.
+    const previousAttempt = await client.attempt.findFirst({
+      where: { guestEmail: email },
+      orderBy: { createdAt: 'desc' },
+      select: { studentId: true },
+    });
+    if (previousAttempt) {
+      const previousGuest = await client.user.findFirst({
+        where: { id: previousAttempt.studentId, isGuest: true },
+        select: { id: true, names: true },
+      });
+      if (previousGuest) return previousGuest;
+    }
+
+    const existing = await client.user.findFirst({
       where: { email, isGuest: true },
       select: { id: true, names: true },
     });
@@ -618,10 +855,10 @@ async function resolveGuest(name: string, email?: string) {
   // Never attach a guest attempt to a staff/student account that happens to
   // share the email; use a separate guest row and leave email null.
   const emailOwner = email
-    ? await prisma.user.findFirst({ where: { email }, select: { id: true } })
+    ? await client.user.findFirst({ where: { email }, select: { id: true } })
     : null;
 
-  return prisma.user.create({
+  return client.user.create({
     data: {
       names: name,
       email: emailOwner ? null : (email ?? null),
@@ -637,14 +874,31 @@ export const getPublicAttempt = async (req: Request, res: Response) => {
   const attempt = await authorisedAttempt(req);
   const token = signAttemptToken(attempt.id, attempt.studentId, tokenTtl(attempt));
 
-  if (attempt.status === 'IN_PROGRESS' || attempt.status === 'PAUSED') {
-    if (attempt.deadlineAt && attempt.deadlineAt.getTime() <= Date.now()) {
-      const summary = await prisma.$transaction((tx) =>
-        scoreAttempt(tx, attempt.id, { auto: true, endedReason: 'EXPIRED' }),
-      );
+  if (isActiveAttemptStatus(attempt.status)) {
+    const policy = infractionPolicy(attempt.sitting.exam);
+    const closure = attemptClosureReason(attempt, attempt.sitting, policy, new Date());
+    if (closure) {
+      let summary: ScoreSummary | null = null;
+      try {
+        summary = await prisma.$transaction((tx) =>
+          scoreAttempt(tx, attempt.id, {
+            auto: true,
+            endedReason: closure,
+            policy,
+          }),
+        );
+      } catch (error) {
+        // A concurrent submit may have committed first. The fresh row and its
+        // current result are authoritative in that case.
+        await handleClosedAttemptError(error, prisma, attempt.id);
+      }
       const fresh = await loadAttempt(attempt.id);
+      const effectiveSummary = summary ?? scoreSummaryFromResult(fresh);
       return res.json({
-        data: { ...attemptResponse(fresh, token), score: visibleScore(fresh, summary) },
+        data: {
+          ...attemptResponse(fresh, token),
+          ...(effectiveSummary ? { score: visibleScore(fresh, effectiveSummary) } : {}),
+        },
       });
     }
   }
@@ -657,14 +911,29 @@ export const savePublicAnswer = async (req: Request, res: Response) => {
   const attempt = await authorisedAttempt(req);
   const body = answerSchema.parse(req.body);
 
-  if (attempt.status !== 'IN_PROGRESS' && attempt.status !== 'PAUSED') {
+  if (!isActiveAttemptStatus(attempt.status)) {
     throw Errors.conflict('ATTEMPT_CLOSED', 'This attempt has already been submitted.');
   }
-  if (attempt.deadlineAt && attempt.deadlineAt.getTime() <= Date.now()) {
-    await prisma.$transaction((tx) =>
-      scoreAttempt(tx, attempt.id, { auto: true, endedReason: 'EXPIRED' }),
+  const policy = infractionPolicy(attempt.sitting.exam);
+  const closure = attemptClosureReason(attempt, attempt.sitting, policy, new Date());
+  if (closure) {
+    try {
+      await prisma.$transaction((tx) =>
+        scoreAttempt(tx, attempt.id, {
+          auto: true,
+          endedReason: closure,
+          policy,
+        }),
+      );
+    } catch (error) {
+      await handleClosedAttemptError(error, prisma, attempt.id);
+    }
+    throw Errors.conflict(
+      closure === 'EXPIRED' ? 'ATTEMPT_EXPIRED' : 'ATTEMPT_CLOSED',
+      closure === 'EXPIRED'
+        ? 'Time is up. Your answers were submitted.'
+        : 'This attempt was automatically submitted because its window or focus-loss limit ended.',
     );
-    throw Errors.conflict('ATTEMPT_EXPIRED', 'Time is up. Your answers were submitted.');
   }
 
   const question = attempt.questions.find(
@@ -678,16 +947,46 @@ export const savePublicAnswer = async (req: Request, res: Response) => {
     positions = positions.filter((position) => validPositions.has(position));
   }
 
-  const now = new Date();
   const value: Prisma.InputJsonValue = { selected: positions } as Prisma.InputJsonValue;
 
-  const saved = await prisma.$transaction(async (tx) => {
+  const outcome = await prisma.$transaction(async (tx) => {
+    // Lock the attempt before reading its state. Scoring uses the same row lock
+    // through its conditional status claim, so the two paths cannot interleave.
+    await tx.$queryRaw`SELECT id FROM attempts WHERE id = ${attempt.id} FOR UPDATE`;
     const current = await tx.attempt.findUnique({
       where: { id: attempt.id },
-      select: { lastSyncSeq: true },
+      select: {
+        lastSyncSeq: true,
+        status: true,
+        deadlineAt: true,
+        tabSwitchCount: true,
+        sitting: {
+          select: {
+            status: true,
+            endsAt: true,
+            isPublic: true,
+            exam: { select: { publicClosesAt: true, audience: true } },
+          },
+        },
+      },
     });
-    const clientSeq = (current?.lastSyncSeq ?? BigInt(0)) + BigInt(1);
+    if (!current) throw Errors.notFound('Attempt');
+    if (!isActiveAttemptStatus(current.status)) {
+      throw Errors.conflict('ATTEMPT_CLOSED', 'This attempt has already been submitted.');
+    }
 
+    const currentNow = new Date();
+    const currentClosure = attemptClosureReason(current, current.sitting, policy, currentNow);
+    if (currentClosure) {
+      await scoreAttempt(tx, attempt.id, {
+        auto: true,
+        endedReason: currentClosure,
+        policy,
+      });
+      return { closed: currentClosure, saved: null };
+    }
+
+    const clientSeq = (current.lastSyncSeq ?? BigInt(0)) + BigInt(1);
     const answer = await tx.answer.upsert({
       where: {
         attemptId_questionVersionId: {
@@ -697,9 +996,9 @@ export const savePublicAnswer = async (req: Request, res: Response) => {
       },
       update: {
         value,
-        flagged: body.flagged ?? false,
+        ...(body.flagged !== undefined ? { flagged: body.flagged } : {}),
         clientSeq,
-        answeredAt: now,
+        answeredAt: currentNow,
       },
       create: {
         attemptId: attempt.id,
@@ -707,7 +1006,7 @@ export const savePublicAnswer = async (req: Request, res: Response) => {
         value,
         flagged: body.flagged ?? false,
         clientSeq,
-        answeredAt: now,
+        answeredAt: currentNow,
       },
     });
 
@@ -717,7 +1016,7 @@ export const savePublicAnswer = async (req: Request, res: Response) => {
         questionVersionId: body.questionVersionId,
         value,
         clientSeq,
-        clientTs: now,
+        clientTs: currentNow,
       },
     });
 
@@ -726,8 +1025,19 @@ export const savePublicAnswer = async (req: Request, res: Response) => {
       data: { lastSyncSeq: clientSeq, version: { increment: 1 } },
     });
 
-    return answer;
+    return { closed: null, saved: answer };
   }, { timeout: 30000, maxWait: 10000 });
+
+  if (outcome.closed) {
+    throw Errors.conflict(
+      outcome.closed === 'EXPIRED' ? 'ATTEMPT_EXPIRED' : 'ATTEMPT_CLOSED',
+      outcome.closed === 'EXPIRED'
+        ? 'Time is up. Your answers were submitted.'
+        : 'This attempt was automatically submitted because its window or focus-loss limit ended.',
+    );
+  }
+  const saved = outcome.saved;
+  if (!saved) throw Errors.conflict('ATTEMPT_CLOSED', 'This attempt has already been submitted.');
 
   res.json({
     data: {
@@ -741,8 +1051,13 @@ export const savePublicAnswer = async (req: Request, res: Response) => {
 };
 
 // --- Submit ---
+const publicSubmitSchema = z.object({
+  autoSubmitted: z.boolean().optional(),
+}).passthrough();
+
 export const submitPublicAttempt = async (req: Request, res: Response) => {
   const attempt = await authorisedAttempt(req);
+  const body = publicSubmitSchema.parse(req.body || {});
 
   if (attempt.status !== 'IN_PROGRESS' && attempt.status !== 'PAUSED') {
     const current = attempt.results[0];
@@ -764,12 +1079,14 @@ export const submitPublicAttempt = async (req: Request, res: Response) => {
     });
   }
 
-  const timedOut = Boolean(attempt.deadlineAt && attempt.deadlineAt.getTime() <= Date.now());
+  const policy = infractionPolicy(attempt.sitting.exam);
+  const closure = attemptClosureReason(attempt, attempt.sitting, policy, new Date());
   const summary = await prisma.$transaction(
     (tx) =>
       scoreAttempt(tx, attempt.id, {
-        auto: timedOut,
-        endedReason: timedOut ? 'EXPIRED' : 'STUDENT_SUBMIT',
+        auto: closure !== null || body.autoSubmitted === true,
+        endedReason: closure ?? (body.autoSubmitted ? 'AUTO_SUBMIT' : 'STUDENT_SUBMIT'),
+        policy,
       }),
     { timeout: 30000, maxWait: 10000 },
   );
@@ -779,7 +1096,7 @@ export const submitPublicAttempt = async (req: Request, res: Response) => {
     data: {
       attemptId: attempt.id,
       submitted: true,
-      autoSubmitted: timedOut,
+      autoSubmitted: fresh.status === 'AUTO_SUBMITTED',
       ...visibleScore(fresh, summary),
     },
   });
@@ -827,6 +1144,23 @@ export const getPublicAttemptResult = async (req: Request, res: Response) => {
   });
 };
 
+function scoreSummaryFromResult(attempt: AttemptWithPaper): ScoreSummary | null {
+  const current = attempt.results[0];
+  if (!current) return null;
+  const percent = Number(current.percent);
+  const passMark = attempt.sitting.exam.passMark != null
+    ? Number(attempt.sitting.exam.passMark)
+    : 50;
+  return {
+    rawScore: Number(current.rawScore),
+    maxScore: Number(current.maxScore),
+    percent,
+    grade: current.grade,
+    gradeLabel: null,
+    passed: percent >= passMark,
+  };
+}
+
 /** Public exams always show their results immediately after submission. */
 function visibleScore(attempt: AttemptWithPaper, summary: Awaited<ReturnType<typeof scoreAttempt>>) {
   return {
@@ -843,21 +1177,41 @@ function visibleScore(attempt: AttemptWithPaper, summary: Awaited<ReturnType<typ
 const lastPublicHeartbeatDbWrite = new Map<string, number>();
 
 export const recordPublicHeartbeat = async (req: Request, res: Response) => {
-  const attempt = await authorisedAttempt(req);
+  let attempt = await authorisedAttempt(req);
   const now = new Date();
+  const policy = infractionPolicy(attempt.sitting.exam);
+  const closure = attemptClosureReason(attempt, attempt.sitting, policy, now);
+  if (closure) {
+    try {
+      await prisma.$transaction((tx) =>
+        scoreAttempt(tx, attempt.id, {
+          auto: true,
+          endedReason: closure,
+          policy,
+        }),
+      );
+    } catch (error) {
+      // Another request may have ended the attempt without a result (for
+      // example, an invigilator ended it). The fresh row is authoritative.
+      await handleClosedAttemptError(error, prisma, attempt.id);
+    }
+    attempt = await loadAttempt(attempt.id);
+  }
+  let status = attempt.status;
   const lastWrite = lastPublicHeartbeatDbWrite.get(attempt.id) || 0;
 
-  if (now.getTime() - lastWrite >= 15_000) {
+  if (isActiveAttemptStatus(status) && now.getTime() - lastWrite >= 15_000) {
     lastPublicHeartbeatDbWrite.set(attempt.id, now.getTime());
-    prisma.attemptEvent.create({
-      data: {
-        attemptId: attempt.id,
-        type: 'HEARTBEAT',
-        clientTs: now,
-        receivedAt: now,
-        payload: (req.body && typeof req.body === 'object' && req.body.meta) ? req.body.meta : null,
-      },
-    }).catch(() => {});
+    const eventResult = await recordAttemptClientEvent(
+      attempt.id,
+      'HEARTBEAT',
+      (req.body && typeof req.body === 'object' && req.body.meta) ? req.body.meta : null,
+      policy,
+    ).catch(() => null);
+    if (eventResult) status = eventResult.status;
+    else if (lastPublicHeartbeatDbWrite.get(attempt.id) === now.getTime()) {
+      lastPublicHeartbeatDbWrite.delete(attempt.id);
+    }
   }
 
   const latestMessage = await prisma.intervention.findFirst({
@@ -867,11 +1221,13 @@ export const recordPublicHeartbeat = async (req: Request, res: Response) => {
 
   res.json({
     data: {
-      status: attempt.status,
-      deadlineAt: attempt.deadlineAt,
-      extraMinutes: attempt.extraMinutes,
-      remainingSec: remainingSec(attempt),
-      isPaused: attempt.status === 'PAUSED',
+      status,
+    deadlineAt: effectiveAttemptDeadline(attempt.deadlineAt, sittingCloseForAttempt(attempt.sitting)),
+    extraMinutes: attempt.extraMinutes,
+    remainingSec: isActiveAttemptStatus(status) ? remainingSec(attempt) : 0,
+      isPaused: status === 'PAUSED',
+      tabSwitchCount: attempt.tabSwitchCount,
+      tabSwitchLimit: policy.tabSwitchLimit,
       message: latestMessage
         ? {
             id: latestMessage.id,
@@ -892,102 +1248,144 @@ const publicEventSchema = z.object({
 export const recordPublicEvent = async (req: Request, res: Response) => {
   const attempt = await authorisedAttempt(req);
   const body = publicEventSchema.parse(req.body);
-  const now = new Date();
   const eventType = body.type;
-
-  await prisma.attemptEvent.create({
-    data: {
-      attemptId: attempt.id,
-      type: eventType,
-      clientTs: now,
-      receivedAt: now,
-      payload: (body.payload || (body.count ? { count: body.count } : null)) as Prisma.InputJsonValue,
-    },
-  }).catch(() => {});
+  const policy = infractionPolicy(attempt.sitting.exam);
 
   if (eventType === 'TAB_SWITCH') {
-    const count = body.count ?? 1;
-    const severity = count >= 2 ? 'HIGH' : 'WARNING';
-    await prisma.flag.create({
+    const result = await recordTabSwitchViolation(attempt.id, policy);
+    return res.json({
       data: {
-        attemptId: attempt.id,
-        ruleKey: 'TAB_SWITCH',
-        severity,
-        details: { switchCount: count, clientTs: now.toISOString() },
+        recorded: result.recorded,
+        tabSwitchCount: result.tabSwitchCount,
+        tabSwitchLimit: result.tabSwitchLimit,
+        status: result.status,
+        autoSubmitted: result.autoSubmitted,
       },
-    }).catch(() => {});
+    });
+  }
 
+  const result = await recordAttemptClientEvent(
+    attempt.id,
+    eventType,
+    (body.payload || (body.count !== undefined ? { count: body.count } : null)) as Prisma.InputJsonValue,
+    policy,
+  );
+  res.json({
+    data: {
+      recorded: result.recorded,
+      status: result.status,
+      autoSubmitted: result.autoSubmitted,
+    },
+  });
+};
+
+export const recordPublicFlag = async (req: Request, res: Response) => {
+  const attempt = await authorisedAttempt(req);
+
+  // If question review flag from candidate UI. Use the same attempt row lock
+  // as autosave so this cannot create or update an answer after submission.
+  if (req.body?.questionVersionId) {
+    const questionVersionId = String(req.body.questionVersionId);
+    if (!attempt.questions.some((question) => question.questionVersionId === questionVersionId)) {
+      throw Errors.badRequest('UNKNOWN_QUESTION', 'That question is not part of this attempt.');
+    }
+    const flagged = Boolean(req.body.flagged);
+    const policy = infractionPolicy(attempt.sitting.exam);
+    const outcome = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM attempts WHERE id = ${attempt.id} FOR UPDATE`;
+      const current = await tx.attempt.findUnique({
+        where: { id: attempt.id },
+        select: {
+          status: true,
+          deadlineAt: true,
+          tabSwitchCount: true,
+          sitting: {
+            select: {
+              status: true,
+              endsAt: true,
+              isPublic: true,
+              exam: { select: { publicClosesAt: true, audience: true } },
+            },
+          },
+        },
+      });
+      if (!current) throw Errors.notFound('Attempt');
+      if (!isActiveAttemptStatus(current.status)) {
+        throw Errors.conflict('ATTEMPT_CLOSED', 'This attempt has already been submitted.');
+      }
+      const closure = attemptClosureReason(current, current.sitting, policy, new Date());
+      if (closure) {
+        await scoreAttempt(tx, attempt.id, { auto: true, endedReason: closure, policy });
+        return { closed: closure };
+      }
+      await tx.answer.upsert({
+        where: { attemptId_questionVersionId: { attemptId: attempt.id, questionVersionId } },
+        create: {
+          attemptId: attempt.id,
+          questionVersionId,
+          value: { selected: [] } as Prisma.InputJsonValue,
+          flagged,
+          clientSeq: BigInt(0),
+          answeredAt: new Date(),
+        },
+        update: { flagged },
+      });
+      return { closed: null };
+    }, { timeout: 30000, maxWait: 10000 });
+    if (outcome.closed) {
+      throw Errors.conflict('ATTEMPT_CLOSED', 'This attempt was automatically submitted.');
+    }
+    return res.json({ data: { recorded: true } });
+  }
+
+  const type = String(req.body?.reason || req.body?.type || 'TAB_SWITCH');
+  if (type === 'TAB_SWITCH') {
+    const result = await recordTabSwitchViolation(attempt.id, infractionPolicy(attempt.sitting.exam));
+    return res.json({
+      data: {
+        recorded: result.recorded,
+        tabSwitchCount: result.tabSwitchCount,
+        tabSwitchLimit: result.tabSwitchLimit,
+        status: result.status,
+        autoSubmitted: result.autoSubmitted,
+      },
+    });
+  }
+  const count = typeof req.body?.count === 'number' ? req.body.count : 1;
+  const now = new Date();
+  const severity = count >= 2 ? 'HIGH' : 'WARNING';
+  const result = await recordAttemptClientEvent(
+    attempt.id,
+    type,
+    { count, ...req.body } as Prisma.InputJsonValue,
+    infractionPolicy(attempt.sitting.exam),
+    {
+      ruleKey: type,
+      severity,
+      details: { switchCount: count, clientTs: now.toISOString() },
+    },
+  );
+
+  if (result.recorded) {
     void publishRealtimeEvent({
       event: 'attempt.flagged',
-      target: {
-        rooms: [`sitting:${attempt.sittingId}`],
-      },
+      target: { rooms: [`sitting:${attempt.sittingId}`] },
       data: {
         sittingId: attempt.sittingId,
         attemptId: attempt.id,
         studentId: attempt.studentId,
-        ruleKey: 'TAB_SWITCH',
+        ruleKey: type,
         severity,
         details: { switchCount: count },
       },
     });
   }
 
-  res.json({ data: { recorded: true } });
-};
-
-export const recordPublicFlag = async (req: Request, res: Response) => {
-  const attempt = await authorisedAttempt(req);
-
-  // If question review flag from candidate UI
-  if (req.body?.questionVersionId) {
-    const questionVersionId = String(req.body.questionVersionId);
-    const flagged = Boolean(req.body.flagged);
-    await prisma.answer.updateMany({
-      where: { attemptId: attempt.id, questionVersionId },
-      data: { flagged },
-    }).catch(() => {});
-    return res.json({ data: { recorded: true } });
-  }
-
-  const type = String(req.body?.reason || req.body?.type || 'TAB_SWITCH');
-  const count = typeof req.body?.count === 'number' ? req.body.count : 1;
-  const now = new Date();
-
-  await prisma.attemptEvent.create({
+  res.json({
     data: {
-      attemptId: attempt.id,
-      type,
-      clientTs: now,
-      receivedAt: now,
-      payload: { count, ...req.body },
-    },
-  }).catch(() => {});
-
-  const severity = count >= 2 ? 'HIGH' : 'WARNING';
-  await prisma.flag.create({
-    data: {
-      attemptId: attempt.id,
-      ruleKey: type,
-      severity,
-      details: { switchCount: count, clientTs: now.toISOString() },
-    },
-  }).catch(() => {});
-
-  void publishRealtimeEvent({
-    event: 'attempt.flagged',
-    target: {
-      rooms: [`sitting:${attempt.sittingId}`],
-    },
-    data: {
-      sittingId: attempt.sittingId,
-      attemptId: attempt.id,
-      studentId: attempt.studentId,
-      ruleKey: type,
-      severity,
-      details: { switchCount: count },
+      recorded: result.recorded,
+      status: result.status,
+      autoSubmitted: result.autoSubmitted,
     },
   });
-
-  res.json({ data: { recorded: true } });
 };

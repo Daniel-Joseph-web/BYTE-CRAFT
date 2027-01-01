@@ -76,7 +76,7 @@ export function getRealtimeSocket(): Socket {
   // Update auth token if it changed (session login or attempt token minted)
   const currentToken = resolveSocketToken();
   if (socketInstance.auth && typeof socketInstance.auth === "object") {
-    (socketInstance.auth as any).token = currentToken;
+    socketInstance.auth = { ...socketInstance.auth, token: currentToken };
   }
 
   return socketInstance;
@@ -85,12 +85,15 @@ export function getRealtimeSocket(): Socket {
 /**
  * React hook to subscribe to a real-time event.
  */
-export function useRealtimeEvent<T = any>(
+export function useRealtimeEvent<T = unknown>(
   event: string,
   callback: (data: T) => void,
 ) {
   const cbRef = useRef(callback);
-  cbRef.current = callback;
+
+  useEffect(() => {
+    cbRef.current = callback;
+  }, [callback]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;

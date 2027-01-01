@@ -101,35 +101,40 @@ export default function QuestionEditor() {
   // Populate from the API once.
   React.useEffect(() => {
     if (!existing) return;
-    setScope(
-      existing.courseId ? `course:${existing.courseId}` : existing.subjectId ? `subject:${existing.subjectId}` : "",
-    );
-    setTopicId(existing.version.topic?.id ?? "");
-    const { cleanText: initialStem, svgMarkup: initialSvg } = extractSvgFromText(existing.version.stem?.text);
-    setStemText(initialStem);
-    setSvgDiagram(initialSvg);
-    setStemMedia(existing.version.stemMedia ?? null);
-    setAnswerFormat(existing.answerFormat === "MCQ_MULTI" ? "MCQ_MULTI" : "MCQ_SINGLE");
-    setDifficulty(existing.version.difficulty ?? "MEDIUM");
-    setMarks(String(existing.version.marks ?? "1"));
-    setExplanation(existing.version.explanation ?? "");
-    setOptions(
-      existing.version.options.length
-        ? existing.version.options.map((option) => ({
-            key: uid(),
-            text: option.body?.text ?? "",
-            correct: option.isCorrect,
-            media: option.media ?? null,
-          }))
-        : [blankOption(), blankOption()],
-    );
-    setHydrated(true);
+    const hydration = window.setTimeout(() => {
+      setScope(
+        existing.courseId ? `course:${existing.courseId}` : existing.subjectId ? `subject:${existing.subjectId}` : "",
+      );
+      setTopicId(existing.version.topic?.id ?? "");
+      const { cleanText: initialStem, svgMarkup: initialSvg } = extractSvgFromText(existing.version.stem?.text);
+      setStemText(initialStem);
+      setSvgDiagram(initialSvg);
+      setStemMedia(existing.version.stemMedia ?? null);
+      setAnswerFormat(existing.answerFormat === "MCQ_MULTI" ? "MCQ_MULTI" : "MCQ_SINGLE");
+      setDifficulty(existing.version.difficulty ?? "MEDIUM");
+      setMarks(String(existing.version.marks ?? "1"));
+      setExplanation(existing.version.explanation ?? "");
+      setOptions(
+        existing.version.options.length
+          ? existing.version.options.map((option) => ({
+              key: uid(),
+              text: option.body?.text ?? "",
+              correct: option.isCorrect,
+              media: option.media ?? null,
+            }))
+          : [blankOption(), blankOption()],
+      );
+      setHydrated(true);
+    }, 0);
+    return () => window.clearTimeout(hydration);
   }, [existing]);
 
   // Default the scope for a new question.
   React.useEffect(() => {
-    if (!isNew || hydrated) return;
-    if (!scope && courses.data?.length) setScope(`course:${courses.data[0].id}`);
+    if (!isNew || hydrated || scope || !courses.data?.length) return;
+    const firstCourseId = courses.data[0].id;
+    const timer = window.setTimeout(() => setScope(`course:${firstCourseId}`), 0);
+    return () => window.clearTimeout(timer);
   }, [isNew, hydrated, scope, courses.data]);
 
   const scopeType = scope.startsWith("course:")
@@ -144,8 +149,9 @@ export default function QuestionEditor() {
 
   React.useEffect(() => {
     // Drop a topic that belongs to a different course/subject.
-    if (!topicId) return;
-    if (topics.data && !topics.data.some((topic) => topic.id === topicId)) setTopicId("");
+    if (!topicId || !topics.data || topics.data.some((topic) => topic.id === topicId)) return;
+    const timer = window.setTimeout(() => setTopicId(""), 0);
+    return () => window.clearTimeout(timer);
   }, [topics.data, topicId]);
 
   const setCorrect = (key: string) => {
@@ -242,8 +248,8 @@ export default function QuestionEditor() {
       await apiClient(`/content/questions/${id}`, { method: "DELETE" });
       toast.show("Question deleted successfully.");
       router.push("/admin/questions");
-    } catch (e: any) {
-      toast.show(e?.message ?? "Failed to delete question.", "err");
+    } catch (e: unknown) {
+      toast.show(errMessage(e, "Failed to delete question."), "err");
       setShowDeleteModal(false);
     } finally {
       setDeleting(false);

@@ -1012,7 +1012,9 @@ model Sitting {
   id                String        @id @default(uuid()) @db.Uuid
   examId            String        @map("exam_id") @db.Uuid
   startsAt          DateTime      @map("starts_at") @db.Timestamptz(3)
-  endsAt            DateTime      @map("ends_at") @db.Timestamptz(3)
+  // Null means the admin did not set a closing window. The sitting remains
+  // available after its start time until an administrator closes it manually.
+  endsAt            DateTime?     @map("ends_at") @db.Timestamptz(3)
   durationMin       Int           @map("duration_min")
   timerMode         TimerMode     @map("timer_mode")
   lateGraceMin      Int           @map("late_grace_min")
@@ -1087,6 +1089,11 @@ model Attempt {
   submittedAt    DateTime?            @map("submitted_at") @db.Timestamptz(3)
   endedReason    AttemptEndedReason?  @map("ended_reason")
   extraMinutes   Int                  @default(0) @map("extra_minutes")
+  // Persisted server-side focus-loss count. Browser state is never authoritative.
+  tabSwitchCount Int                  @default(0) @map("tab_switch_count")
+  // An administrator can authorize one further attempt without erasing the
+  // completed attempt, its answers, or its result history.
+  retakeGrantedAt DateTime?           @map("retake_granted_at") @db.Timestamptz(3)
   pausedAt       DateTime?            @map("paused_at") @db.Timestamptz(3)
   pausedTotalSec Int                  @default(0) @map("paused_total_sec")
   // The auth session that owns this attempt — the basis of the

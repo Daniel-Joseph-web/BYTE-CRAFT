@@ -55,10 +55,15 @@ export function Sidebar({
   // Persist the collapsed state so navigating between tabs (or a reload)
   // never pops the rail back open.
   React.useEffect(() => {
+    let stored: string | null = null;
     try {
-      const stored = localStorage.getItem("bc-sidebar-collapsed");
-      if (stored === "1") setIsCollapsed(true);
-    } catch {}
+      stored = localStorage.getItem("bc-sidebar-collapsed");
+    } catch {
+      return;
+    }
+    if (stored !== "1") return;
+    const timer = window.setTimeout(() => setIsCollapsed(true), 0);
+    return () => window.clearTimeout(timer);
   }, []);
   React.useEffect(() => {
     try {

@@ -93,6 +93,41 @@ export function CandidateParticipationModal({
     ? `${computedPublicUrl}${computedPublicUrl.includes("?") ? "&" : "?"}code=${accessCode}`
     : computedPublicUrl;
 
+  const handleRegenerateCode = React.useCallback(async (silent = false) => {
+    setBusy(true);
+    setConfirmRegen(false);
+    const candidates = [
+      exam.sittingId ? `/admin/schedule/${exam.sittingId}/access-code` : null,
+      `/admin/schedule/${exam.id}/access-code`,
+      `/admin/exams/${exam.id}/access-code`,
+      `/admin/exams/${exam.id}/access-code`,
+    ].filter(Boolean) as string[];
+
+    let generated: string | null = null;
+    let lastError: unknown = null;
+
+    for (const endpoint of candidates) {
+      try {
+        const res = await apiClient<{ data: { accessCode: string } }>(endpoint, { method: "POST" });
+        if (res.data?.accessCode) {
+          generated = res.data.accessCode;
+          break;
+        }
+      } catch (e) {
+        lastError = e;
+      }
+    }
+
+    if (generated) {
+      setAccessCode(generated);
+      onCodeUpdated?.(generated);
+      if (!silent) toast.show("Access code generated successfully!");
+    } else if (!silent) {
+      toast.show(errMessage(lastError), "err");
+    }
+    setBusy(false);
+    }, [exam.id, exam.sittingId, onCodeUpdated, toast.show]);
+
   // If code is not available, automatically fetch it with resilient fallbacks
   React.useEffect(() => {
     if (!accessCode) {
@@ -135,7 +170,7 @@ export function CandidateParticipationModal({
         isMounted = false;
       };
     }
-  }, [accessCode, exam.id, exam.sittingId, onCodeUpdated]);
+  }, [accessCode, exam.id, exam.sittingId, onCodeUpdated, handleRegenerateCode]);
 
   const copyText = async (text: string, key: string, label: string) => {
     await copyToClipboard(text);
@@ -144,41 +179,6 @@ export function CandidateParticipationModal({
     setTimeout(() => {
       setCopiedKey((curr) => (curr === key ? null : curr));
     }, 2500);
-  };
-
-  const handleRegenerateCode = async (silent = false) => {
-    setBusy(true);
-    setConfirmRegen(false);
-    const candidates = [
-      exam.sittingId ? `/admin/schedule/${exam.sittingId}/access-code` : null,
-      `/admin/schedule/${exam.id}/access-code`,
-      `/admin/exams/${exam.id}/access-code`,
-      `/admin/exams/${exam.id}/access-code`,
-    ].filter(Boolean) as string[];
-
-    let generated: string | null = null;
-    let lastError: unknown = null;
-
-    for (const endpoint of candidates) {
-      try {
-        const res = await apiClient<{ data: { accessCode: string } }>(endpoint, { method: "POST" });
-        if (res.data?.accessCode) {
-          generated = res.data.accessCode;
-          break;
-        }
-      } catch (e) {
-        lastError = e;
-      }
-    }
-
-    if (generated) {
-      setAccessCode(generated);
-      onCodeUpdated?.(generated);
-      if (!silent) toast.show("Access code generated successfully!");
-    } else if (!silent) {
-      toast.show(errMessage(lastError), "err");
-    }
-    setBusy(false);
   };
 
   const copyFullCandidateNotice = async () => {

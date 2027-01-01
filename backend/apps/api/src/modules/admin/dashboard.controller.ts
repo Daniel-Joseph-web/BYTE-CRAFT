@@ -3,6 +3,7 @@ import { prisma } from '../../lib/prisma';
 import { fmtDay, LAGOS_OFFSET_MS, todayLagos } from '../../lib/http';
 import { targetLabel } from '../../lib/audit';
 import { env } from '../../config/env';
+import { sittingCloseForAttempt } from '../../lib/exam-policy';
 
 const DAYS = 30;
 const DAY_MS = 86_400_000;
@@ -95,7 +96,11 @@ export const getDashboard = async (_req: Request, res: Response, next: NextFunct
         questionCount: totalQuestions,
         sittingId: sitting?.id ?? null,
         startsAt: sitting?.startsAt ? sitting.startsAt.toISOString() : exam.publicOpensAt?.toISOString() ?? null,
-        endsAt: sitting?.endsAt ? sitting.endsAt.toISOString() : exam.publicClosesAt?.toISOString() ?? null,
+        endsAt: sittingCloseForAttempt({
+          isPublic: sitting?.isPublic ?? false,
+          endsAt: sitting?.endsAt,
+          exam: { audience: exam.audience, publicClosesAt: exam.publicClosesAt },
+        }),
         venue: sitting?.venue ?? null,
         accessCode: code,
         publicSlug: exam.publicSlug,

@@ -12,6 +12,7 @@
  * renders without a backend. Unknown endpoints degrade gracefully:
  * GET → empty page, everything else → { ok: true }.
  */
+import type { Socket } from "socket.io-client";
 import * as F from "./fixtures";
 
 // Opt-in: set NEXT_PUBLIC_MOCK=1 to browse the UI without a backend.
@@ -34,7 +35,7 @@ function csv(text: string): Response {
 type Rule = {
   m?: string[]; // methods; omit = any
   p: RegExp;
-  h: (m: RegExpMatchArray, q: URLSearchParams, body: any) => unknown | { __csv: string };
+  h: (m: RegExpMatchArray, q: URLSearchParams, body: unknown) => unknown | { __csv: string };
 };
 
 /* Shared by apiClient, publicExamClient and any raw fetch(). */
@@ -72,7 +73,7 @@ const RULES: Rule[] = [
   ]) }) },
   { p: /^\/admin\/users\/[^/]+\/courses$/, h: () => ({ data: { courseIds: ["c-bio103", "c-phy101"] } }) },
   { m: ["GET"], p: /^\/admin\/users$/, h: (m, q) => {
-    let rows: any[] = F.MOCK_USERS;
+    let rows = F.MOCK_USERS;
     const role = q.get("role");
     if (role === "ADMIN") rows = rows.filter((u) => u.roles.includes("ADMIN"));
     if (role === "STUDENT") rows = rows.filter((u) => u.roles.includes("STUDENT"));
@@ -274,7 +275,7 @@ export function mockResponse(input: RequestInfo | URL, init?: RequestInit): Resp
 
   const method = (init?.method ?? (input instanceof Request ? input.method : "GET") ?? "GET").toUpperCase();
   const q = new URLSearchParams(search);
-  let body: any = null;
+  let body: unknown = null;
   const rawBody = init?.body;
   if (typeof rawBody === "string") {
     try { body = JSON.parse(rawBody); } catch { body = rawBody; }
@@ -286,8 +287,10 @@ export function mockResponse(input: RequestInfo | URL, init?: RequestInit): Resp
     if (rule.m && !rule.m.includes(method)) continue;
     const match = path.match(rule.p);
     if (!match) continue;
-    const out = rule.h(match, q, body) as any;
-    if (out && typeof out === "object" && "__csv" in out) return csv(out.__csv);
+    const out = rule.h(match, q, body);
+    if (out && typeof out === "object" && "__csv" in out && typeof out.__csv === "string") {
+      return csv(out.__csv);
+    }
     return json(out);
   }
 
@@ -320,7 +323,7 @@ export function installMockFetch() {
  * A fake socket.io client so realtime-dependent screens render quietly
  * instead of retrying a gateway that does not exist.
  */
-export function createMockSocket(): any {
+export function createMockSocket(): Socket {
   const listeners = new Map<string, Set<(d: unknown) => void>>();
   const socket = {
     id: "mock-socket",
@@ -341,5 +344,5 @@ export function createMockSocket(): any {
     // Used by components that introspect the manager: pretend everything is healthy.
     io: { engine: { on() {} } },
   };
-  return socket;
+  return socket as unknown as Socket;
 }

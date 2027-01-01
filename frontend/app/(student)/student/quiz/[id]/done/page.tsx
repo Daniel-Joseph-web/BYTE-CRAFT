@@ -9,6 +9,13 @@ import { useUser } from "@/components/auth/user-context";
 import { exitFullscreen } from "@/lib/browser";
 import { getRealtimeSocket } from "@/lib/realtime";
 
+type BroadcastPayload = {
+  type?: string;
+  event?: string;
+  message?: unknown;
+  data?: { message?: unknown };
+};
+
 function ExamDoneContent() {
   const router = useRouter();
   const params = useParams();
@@ -29,7 +36,7 @@ function ExamDoneContent() {
 
     socket.emit("join_sitting", sittingId);
 
-    const handleRealtimeBroadcast = (payload: any) => {
+    const handleRealtimeBroadcast = (payload: BroadcastPayload) => {
       if (payload?.type === "sitting.broadcast" || payload?.event === "sitting.broadcast") {
         const msg = payload?.data?.message || payload?.message;
         if (msg) setBroadcastMessage(String(msg));
@@ -71,19 +78,22 @@ function ExamDoneContent() {
       window.history.replaceState(null, "", window.location.href);
     }
 
-    // Format time in Africa/Lagos
-    setTime(
-      new Intl.DateTimeFormat("en-NG", {
-        timeZone: "Africa/Lagos",
-        year: "numeric",
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        hour12: true,
-      }).format(new Date())
-    );
+    // Format time in Africa/Lagos after hydration.
+    const timer = window.setTimeout(() => {
+      setTime(
+        new Intl.DateTimeFormat("en-NG", {
+          timeZone: "Africa/Lagos",
+          year: "numeric",
+          month: "short",
+          day: "numeric",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          hour12: true,
+        }).format(new Date()),
+      );
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   // Sign out / return countdown
