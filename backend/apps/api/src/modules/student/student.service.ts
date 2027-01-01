@@ -805,8 +805,17 @@ export async function startSittingAttempt(
     }).catch(() => {});
   }
 
-  // Check access code if required with brute-force rate limiting
-  if (sitting.accessCodeHash) {
+  // The start briefing and quiz page can both call this endpoint. An active
+  // attempt has already been unlocked, so resuming it must not require the
+  // access code again or create a start/redirect loop.
+  const resumingActiveAttempt = sitting.attempts.some((attempt) =>
+    isActiveAttemptStatus(attempt.status),
+  );
+  let accessCodeValidated = !sitting.accessCodeHash;
+
+  const validateAccessCode = async () => {
+    if (!sitting.accessCodeHash || accessCodeValidated) return;
+
     await checkAccessCodeRateLimit(userId, sitting.id);
 
     if (!accessCode) {
@@ -823,6 +832,11 @@ export async function startSittingAttempt(
     }
 
     await clearFailedAccessCode(userId, sitting.id);
+    accessCodeValidated = true;
+  };
+
+  if (!resumingActiveAttempt) {
+    await validateAccessCode();
   }
 
   // The deadline is calculated again inside the locked start transaction below.
@@ -1040,6 +1054,12 @@ export async function startSittingAttempt(
         },
       }).catch(() => {});
       return { attempt: latest, resumed: true, adminRetake: false, window: paperWindow() };
+    }
+
+    // If the attempt changed while this request was waiting for the lock,
+    // validate the code before allowing a retake or a new attempt.
+    if (!accessCodeValidated) {
+      await validateAccessCode();
     }
 
     let adminRetake = false;
