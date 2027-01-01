@@ -725,6 +725,7 @@ export const bulkDeleteQuestions = async (req: Request, res: Response) => {
       await writeAudit(tx, actor, {
         action: 'question.bulk_delete',
         targetType: 'Question',
+        targetId: 'bulk',
         after: { deletedCount: deletableIds.length, skippedInUse },
       });
     });
