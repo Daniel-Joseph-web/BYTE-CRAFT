@@ -260,7 +260,7 @@ export default function ExamBuilder() {
           shuffleOptions,
           showResults: true,
           allowRetake,
-          maxAttempts: allowRetake ? Math.max(1, Number(maxAttempts) || 1) : 1,
+          maxAttempts: allowRetake ? Math.max(2, Number(maxAttempts) || 2) : 1,
           ...(customGrades ? { gradeBands: buildGradeBands() } : {}),
         },
         sections: sections.map((section) => ({
@@ -706,7 +706,11 @@ export default function ExamBuilder() {
                       <select
                         className={selectCls}
                         value={allowRetake ? "multi" : "single"}
-                        onChange={(e) => setAllowRetake(e.target.value === "multi")}
+                        onChange={(e) => {
+                          const multi = e.target.value === "multi";
+                          setAllowRetake(multi);
+                          if (multi && Number(maxAttempts) < 2) setMaxAttempts("2");
+                        }}
                       >
                         <option value="single">One attempt</option>
                         <option value="multi">Allow retakes</option>
@@ -714,7 +718,7 @@ export default function ExamBuilder() {
                       {allowRetake && (
                         <Input
                           type="number"
-                          min={1}
+                          min={2}
                           max={20}
                           className="mt-2"
                           value={maxAttempts}

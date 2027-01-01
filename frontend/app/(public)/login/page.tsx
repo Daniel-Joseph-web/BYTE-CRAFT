@@ -38,8 +38,8 @@ export default function LoginPage({ portal: fixedPortal }: { portal?: Portal }) 
     if (fixedPortal) return;
     const q = new URLSearchParams(window.location.search).get("portal");
     if (isPortal(q)) {
-      setPortal(q);
-      return;
+      const timer = window.setTimeout(() => setPortal(q), 0);
+      return () => window.clearTimeout(timer);
     }
 
     // Check if platform is in maintenance mode
@@ -90,8 +90,9 @@ export default function LoginPage({ portal: fixedPortal }: { portal?: Portal }) 
 
       // One account, one role: go straight to that role's home — no portal picker.
       window.location.assign(homeForRole(res.data.user.primaryRole));
-    } catch (err: any) {
+    } catch (err: unknown) {
       const apiError = err as ApiError;
+      const errorName = err instanceof Error ? err.name : undefined;
       if (apiError?.code === "MAINTENANCE_MODE" || apiError?.message?.toLowerCase().includes("maintenance")) {
         window.location.replace("/maintenance");
         return;
@@ -124,7 +125,7 @@ export default function LoginPage({ portal: fixedPortal }: { portal?: Portal }) 
           message: "Account not activated. Please contact your Byte Craft group host.",
           isLocked: false,
         });
-      } else if (err.name === "TypeError" || msg.toLowerCase().includes("network") || msg.toLowerCase().includes("fetch")) {
+      } else if (errorName === "TypeError" || msg.toLowerCase().includes("network") || msg.toLowerCase().includes("fetch")) {
         setError({
           message: "Cannot communicate with the quiz server. Please check your network connection.",
           isLocked: false,

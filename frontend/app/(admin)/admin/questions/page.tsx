@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { useApi, useDebounced, type PageMeta } from "@/lib/useApi";
 import { mediaSrc, apiClient } from "@/lib/apiClient";
-import { ConfirmModal, ErrorBanner, Pagination, selectCls, useToast } from "@/components/admin/ui";
+import { ConfirmModal, ErrorBanner, Pagination, errMessage, selectCls, useToast } from "@/components/admin/ui";
 import { MathText, cleanQuestionStem } from "@/components/question/math-text";
 import { DiagramRenderer, extractSvgFromText } from "@/components/question/diagram-renderer";
 
@@ -52,6 +52,7 @@ interface QuestionVersion {
     position: number;
     isCorrect: boolean;
     body?: { text?: string } | null;
+    text?: string;
     mediaUrl?: string | null;
   }[];
 }
@@ -150,8 +151,8 @@ export default function QuestionBank() {
       });
       toast.show(nextStatus === "APPROVED" ? "Question approved." : "Question saved as draft.");
       await reload();
-    } catch (e: any) {
-      toast.show(e?.message ?? "Failed to update question status.", "err");
+    } catch (e: unknown) {
+      toast.show(errMessage(e, "Failed to update question status."), "err");
     } finally {
       setTogglingId(null);
     }
@@ -170,8 +171,8 @@ export default function QuestionBank() {
         return next;
       });
       await reload();
-    } catch (e: any) {
-      toast.show(e?.message ?? "Failed to delete question.", "err");
+    } catch (e: unknown) {
+      toast.show(errMessage(e, "Failed to delete question."), "err");
     } finally {
       setIsDeleting(false);
     }
@@ -249,8 +250,8 @@ export default function QuestionBank() {
       setSelectedIds(new Set());
       setBulkDeleteOpen(false);
       await reload();
-    } catch (e: any) {
-      toast.show(e?.message ?? "Failed to delete selected questions.", "err");
+    } catch (e: unknown) {
+      toast.show(errMessage(e, "Failed to delete selected questions."), "err");
     } finally {
       setBulkDeleting(false);
     }
@@ -666,7 +667,7 @@ export default function QuestionBank() {
                         {String.fromCharCode(65 + idx)}
                       </span>
                       <div className="flex-1">
-                        <MathText text={opt.body?.text || (opt as any).text || "Option"} />
+                        <MathText text={opt.body?.text || opt.text || "Option"} />
                       </div>
                       {opt.isCorrect && (
                         <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full shrink-0">

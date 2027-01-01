@@ -106,10 +106,6 @@ export default function AuditLogs() {
     totalPages: 1,
   };
 
-  React.useEffect(() => {
-    setCurrentPage(1);
-  }, [debouncedSearch, roleFilter, categoryFilter, dateFilter]);
-
   const hasFilters =
     !!searchQuery || !!roleFilter || !!categoryFilter || dateFilter !== "30d";
 
@@ -190,7 +186,7 @@ export default function AuditLogs() {
             <Input
               placeholder="Search user, action, target, request ID..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
               className="pl-9 h-9.5 text-[13px] bg-white"
             />
           </div>
@@ -198,7 +194,7 @@ export default function AuditLogs() {
           <div className="relative">
             <select
               value={dateFilter}
-              onChange={(e) => setDateFilter(e.target.value as typeof dateFilter)}
+              onChange={(e) => { setDateFilter(e.target.value as typeof dateFilter); setCurrentPage(1); }}
               className="h-9.5 rounded-[6px] border border-gray-300 bg-white pl-8 pr-3 text-[13px] font-medium text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
             >
               <option value="today">Today</option>
@@ -211,7 +207,7 @@ export default function AuditLogs() {
 
           <select
             value={roleFilter}
-            onChange={(e) => setRoleFilter(e.target.value)}
+            onChange={(e) => { setRoleFilter(e.target.value); setCurrentPage(1); }}
             className="h-9.5 rounded-[6px] border border-gray-300 bg-white px-3 text-[13px] font-medium text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
           >
             <option value="">All roles</option>
@@ -221,7 +217,7 @@ export default function AuditLogs() {
 
           <select
             value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value as "" | Category)}
+            onChange={(e) => { setCategoryFilter(e.target.value as "" | Category); setCurrentPage(1); }}
             className="h-9.5 rounded-[6px] border border-gray-300 bg-white px-3 text-[13px] font-medium text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
           >
             <option value="">All categories</option>

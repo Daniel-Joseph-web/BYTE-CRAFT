@@ -26,7 +26,7 @@ import {
 import { cn } from "@/lib/utils";
 import Link from "next/link";
 import { useRouter, useParams } from "next/navigation";
-import { apiClient, mediaSrc } from "@/lib/apiClient";
+import { apiClient, mediaSrc, type ApiError } from "@/lib/apiClient";
 import { getRealtimeSocket } from "@/lib/realtime";
 import {
   isFullscreen as getIsFullscreen,
@@ -71,6 +71,44 @@ type QuestionItem = {
   isFlagged: boolean;
 };
 
+type PendingAnswerSave = {
+  timer: NodeJS.Timeout | null;
+  releaseTimer: (() => void) | null;
+  promise: Promise<void>;
+  cancelled: boolean;
+  send: () => Promise<void>;
+};
+
+type StudentInterventionPayload = {
+  id?: string;
+  attemptId?: string;
+  action?: string;
+  message?: unknown;
+  reason?: unknown;
+  extra?: { message?: unknown };
+  extraMinutes?: number;
+  minutes?: number;
+  deadlineAt?: string;
+};
+
+type StudentBroadcastPayload = {
+  id?: string;
+  message?: unknown;
+  text?: unknown;
+  title?: unknown;
+  sentAt?: string;
+};
+
+function instructionDisplay(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") {
+    const instructions = value as { text?: unknown; general?: unknown };
+    if (typeof instructions.text === "string") return instructions.text;
+    if (typeof instructions.general === "string") return instructions.general;
+  }
+  return JSON.stringify(value, null, 2) ?? "";
+}
+
 type PaperPayload = {
   attemptId: string;
   sittingId: string;
@@ -78,15 +116,16 @@ type PaperPayload = {
   studentName?: string | null;
   status: string;
   startedAt: string;
-  deadlineAt: string;
+  deadlineAt: string | null;
   endsAt: string | null;
   antiCheatEnabled?: boolean;
+  tabSwitchCount?: number;
   tabSwitchLimit?: number;
   autosaveSeconds?: number;
   heartbeatSeconds?: number;
   courseCode?: string;
   courseTitle?: string;
-  instructions?: Record<string, any> | null;
+  instructions?: unknown;
   remainingSec: number;
   totalQuestions: number;
   sections?: ExamSectionMeta[];
@@ -114,6 +153,7 @@ export default function ExamAttemptPage() {
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "error">("saved");
   const [deadline, setDeadline] = useState<Date | null>(null);
   const [endsAt, setEndsAt] = useState<Date | null>(null);
+  const [clockNow, setClockNow] = useState<number | null>(null);
   const [remainingSec, setRemainingSec] = useState<number>(3600);
   const [antiCheatEnabled, setAntiCheatEnabled] = useState<boolean>(true);
 
@@ -121,8 +161,11 @@ export default function ExamAttemptPage() {
   const [showSubmitModal, setShowSubmitModal] = useState(false);
   const [showInstructionsModal, setShowInstructionsModal] = useState(false);
   const [showMobilePalette, setShowMobilePalette] = useState(false);
-  const [paperInstructions, setPaperInstructions] = useState<any>(null);
+  const [paperInstructions, setPaperInstructions] = useState<unknown>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const autoSubmitStartedRef = useRef(false);
+  const autoSubmitHandlerRef = useRef<(() => Promise<void>) | null>(null);
+  const submissionInFlightRef = useRef(false);
 
   // Multiple Sections Workflow State
   const [showMultipleSectionsIntro, setShowMultipleSectionsIntro] = useState<boolean>(false);
@@ -139,12 +182,16 @@ export default function ExamAttemptPage() {
   const [calcExpr, setCalcExpr] = useState<string>("");
   const [calcResult, setCalcResult] = useState<string>("0");
 
-  const pendingSaveTimers = useRef<Map<number, NodeJS.Timeout>>(new Map());
+  const pendingAnswerSaves = useRef<Map<number, PendingAnswerSave>>(new Map());
   const [candidateName, setCandidateName] = useState<string>("");
   const [candidateStudentId, setCandidateStudentId] = useState<string>("");
 
   // Tab Switch Anti-Cheat State
   const [tabSwitches, setTabSwitches] = useState<number>(0);
+  const tabSwitchesRef = useRef(0);
+  const tabSwitchReportPending = useRef(false);
+  const lastFocusLossEventRef = useRef(0);
+  const focusLossQueuedRef = useRef(false);
   const [tabWarningModal, setTabWarningModal] = useState<number | null>(null);
 
   // Live Proctor Monitoring & Vanishing Broadcast State
@@ -166,9 +213,24 @@ export default function ExamAttemptPage() {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   useEffect(() => {
-    setIsFullscreen(getIsFullscreen());
-    return onFullscreenChange(setIsFullscreen);
+    const initialTimer = window.setTimeout(() => setIsFullscreen(getIsFullscreen()), 0);
+    const unsubscribe = onFullscreenChange(setIsFullscreen);
+    return () => {
+      window.clearTimeout(initialTimer);
+      unsubscribe();
+    };
   }, []);
+
+  useEffect(() => {
+    if (!endsAt) return;
+    const updateClock = () => setClockNow(Date.now());
+    const initialTimer = window.setTimeout(updateClock, 0);
+    const interval = window.setInterval(updateClock, 1000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [endsAt]);
 
   // 1. Initial Load: Start or resume attempt for this sitting
   useEffect(() => {
@@ -189,7 +251,7 @@ export default function ExamAttemptPage() {
         if (!active) return;
         const paper = res.data;
 
-        if (paper.status === "SUBMITTED" || paper.status === "AUTO_SUBMITTED") {
+        if (["SUBMITTED", "AUTO_SUBMITTED", "TERMINATED", "EXPIRED"].includes(paper.status)) {
           router.replace(`/student/quiz/${sittingId}/done`);
           return;
         }
@@ -205,9 +267,10 @@ export default function ExamAttemptPage() {
         if (typeof paper.tabSwitchLimit === "number") {
           setTabSwitchLimit(paper.tabSwitchLimit);
         }
-        if (paper.endsAt) {
-          setEndsAt(new Date(paper.endsAt));
-        }
+        const savedTabSwitchCount = paper.tabSwitchCount ?? 0;
+        tabSwitchesRef.current = savedTabSwitchCount;
+        setTabSwitches(savedTabSwitchCount);
+        setEndsAt(paper.endsAt ? new Date(paper.endsAt) : null);
 
         setQuestions(paper.questions);
         if (paper.sections && Array.isArray(paper.sections)) {
@@ -240,18 +303,23 @@ export default function ExamAttemptPage() {
         } else {
           setRemainingSec(paper.remainingSec || 3600);
         }
-      } catch (err: any) {
+      } catch (err: unknown) {
         if (!active) return;
+        const apiError = err as ApiError;
+        if (["EXAM_ALREADY_TAKEN", "ATTEMPT_CLOSED", "ATTEMPT_NOT_ACTIVE"].includes(apiError.code ?? "")) {
+          router.replace(`/student/quiz/${sittingId}/done?cause=auto`);
+          return;
+        }
         // If an access code is needed to unlock or sitting has not been started, redirect to official start briefing
         if (
-          err?.code === "ACCESS_CODE_REQUIRED" ||
-          err?.code === "INVALID_ACCESS_CODE" ||
-          err?.message?.toLowerCase().includes("access code")
+          apiError.code === "ACCESS_CODE_REQUIRED" ||
+          apiError.code === "INVALID_ACCESS_CODE" ||
+          apiError.message?.toLowerCase().includes("access code")
         ) {
           router.replace(`/student/quiz/${sittingId}/start`);
           return;
         }
-        setLoadError(err?.message || "Failed to load quiz paper.");
+        setLoadError(apiError.message || "Failed to load quiz paper.");
       } finally {
         if (active) setLoading(false);
       }
@@ -273,61 +341,131 @@ export default function ExamAttemptPage() {
       setRemainingSec(secLeft);
 
       if (secLeft <= 0) {
-        // Never auto-submit: hold at 00:00 so the quiz stays open for review.
         clearInterval(interval);
+        if (!autoSubmitStartedRef.current) {
+          autoSubmitStartedRef.current = true;
+          void autoSubmitHandlerRef.current?.();
+        }
       }
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [deadline]);
+  }, [deadline, attemptId]);
 
-  // 3. Tab-switch Monitor (enforces 3-strike limit with auto-submit)
+  // 3. Tab-switch Monitor (server-persisted strikes with auto-submit)
   useEffect(() => {
-    if (!antiCheatEnabled || isSubmitting || loading) return;
+    if (!antiCheatEnabled || isSubmitting || loading || !attemptId) return;
+    let disposed = false;
 
     const isDocHidden = () => {
       if (typeof document === "undefined") return false;
-      const doc = document as any;
+      const doc = document as Document & {
+        webkitHidden?: boolean;
+        mozHidden?: boolean;
+        msHidden?: boolean;
+      };
       return Boolean(doc.hidden || doc.webkitHidden || doc.mozHidden || doc.msHidden);
     };
 
-    const handleVisibilityChange = () => {
-      if (isDocHidden()) {
-        setTabSwitches((prev) => {
-          const nextCount = prev + 1;
-
-          // Report event to backend so live proctor monitoring console flags it immediately
-          if (attemptId) {
-            void apiClient(`/student/attempts/${attemptId}/events`, {
-              method: "POST",
-              body: JSON.stringify({ type: "TAB_SWITCH", count: nextCount }),
-            }).catch(() => {});
-          }
-
-          if (nextCount >= tabSwitchLimit) {
-            setTabWarningModal(tabSwitchLimit);
-            void handleAutoSubmit();
-          } else {
-            setTabWarningModal(nextCount);
-          }
-          return nextCount;
-        });
+    const reportFocusLoss = async (): Promise<void> => {
+      const eventTime = Date.now();
+      // blur, visibilitychange, and pagehide often describe one transition.
+      if (disposed || eventTime - lastFocusLossEventRef.current < 750) return;
+      lastFocusLossEventRef.current = eventTime;
+      if (tabSwitchReportPending.current) {
+        focusLossQueuedRef.current = true;
+        return;
       }
+      if (submissionInFlightRef.current) return;
+      if (tabSwitchesRef.current >= tabSwitchLimit) {
+        setTabWarningModal(tabSwitchLimit);
+        if (!autoSubmitStartedRef.current) {
+          autoSubmitStartedRef.current = true;
+          void autoSubmitHandlerRef.current?.();
+        }
+        return;
+      }
+
+      tabSwitchReportPending.current = true;
+      const previousCount = tabSwitchesRef.current;
+      const nextCount = previousCount + 1;
+      tabSwitchesRef.current = nextCount;
+      setTabSwitches(nextCount);
+      setTabWarningModal(nextCount);
+
+      try {
+        const res = await apiClient<{
+          data: {
+            tabSwitchCount?: number;
+            tabSwitchLimit?: number;
+            status?: string;
+            autoSubmitted?: boolean;
+          };
+        }>(`/student/attempts/${attemptId}/events`, {
+          method: "POST",
+          // The server increments its own persisted counter; never trust this
+          // browser-supplied value or a count restored from local storage.
+          // keepalive also covers the final pagehide event during navigation.
+          keepalive: true,
+          body: JSON.stringify({ type: "TAB_SWITCH" }),
+        });
+        if (disposed) return;
+
+        const serverCount = res.data.tabSwitchCount ?? nextCount;
+        const serverLimit = res.data.tabSwitchLimit ?? tabSwitchLimit;
+        tabSwitchesRef.current = serverCount;
+        setTabSwitches(serverCount);
+        setTabWarningModal(serverCount);
+
+        if (res.data.autoSubmitted || res.data.status === "AUTO_SUBMITTED" || serverCount >= serverLimit) {
+          setTabWarningModal(serverLimit);
+          if (!autoSubmitStartedRef.current) {
+            autoSubmitStartedRef.current = true;
+            await autoSubmitHandlerRef.current?.();
+          }
+        }
+      } catch {
+        if (!disposed) {
+          tabSwitchesRef.current = previousCount;
+          setTabSwitches(previousCount);
+          setTabWarningModal(previousCount > 0 ? previousCount : null);
+        }
+      } finally {
+        tabSwitchReportPending.current = false;
+        if (focusLossQueuedRef.current && !disposed) {
+          focusLossQueuedRef.current = false;
+          void reportFocusLoss();
+        }
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (isDocHidden()) void reportFocusLoss();
+    };
+    const handleWindowBlur = () => void reportFocusLoss();
+    const handlePageHide = () => void reportFocusLoss();
+    const handleFullscreenChange = () => {
+      if (!document.fullscreenElement) void reportFocusLoss();
     };
 
     const handleContextMenu = (e: MouseEvent) => e.preventDefault();
     const handleCopyCutPaste = (e: ClipboardEvent) => e.preventDefault();
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    document.addEventListener("webkitvisibilitychange", handleVisibilityChange as any);
+    window.addEventListener("blur", handleWindowBlur);
+    window.addEventListener("pagehide", handlePageHide);
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
     document.addEventListener("contextmenu", handleContextMenu);
     document.addEventListener("copy", handleCopyCutPaste);
     document.addEventListener("cut", handleCopyCutPaste);
     document.addEventListener("paste", handleCopyCutPaste);
 
     return () => {
+      disposed = true;
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      document.removeEventListener("webkitvisibilitychange", handleVisibilityChange as any);
+      window.removeEventListener("blur", handleWindowBlur);
+      window.removeEventListener("pagehide", handlePageHide);
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
       document.removeEventListener("contextmenu", handleContextMenu);
       document.removeEventListener("copy", handleCopyCutPaste);
       document.removeEventListener("cut", handleCopyCutPaste);
@@ -346,6 +484,9 @@ export default function ExamAttemptPage() {
             status: string;
             deadlineAt: string | null;
             extraMinutes: number;
+            tabSwitchCount?: number;
+            tabSwitchLimit?: number;
+            endsAt?: string | null;
             isPaused: boolean;
             message: { id: string; text: string; sentAt: string } | null;
           };
@@ -354,15 +495,26 @@ export default function ExamAttemptPage() {
         if (res?.data) {
           if (res.data.status === "PAUSED") {
             setIsPausedByProctor(true);
-          } else if (res.data.status === "SUBMITTED" || res.data.status === "AUTO_SUBMITTED") {
+          } else if (["SUBMITTED", "AUTO_SUBMITTED", "TERMINATED", "EXPIRED"].includes(res.data.status)) {
             router.replace(`/student/quiz/${sittingId}/done`);
           } else {
             setIsPausedByProctor(false);
           }
 
+          if (typeof res.data.tabSwitchCount === "number") {
+            tabSwitchesRef.current = res.data.tabSwitchCount;
+            setTabSwitches(res.data.tabSwitchCount);
+          }
+          if (typeof res.data.tabSwitchLimit === "number") {
+            setTabSwitchLimit(res.data.tabSwitchLimit);
+          }
+          if (res.data.endsAt !== undefined) {
+            setEndsAt(res.data.endsAt ? new Date(res.data.endsAt) : null);
+          }
           if (res.data.deadlineAt) {
             const dl = new Date(res.data.deadlineAt);
             setDeadline(dl);
+            if (dl.getTime() > Date.now()) autoSubmitStartedRef.current = false;
           }
 
           if (res.data.message?.text) {
@@ -388,7 +540,10 @@ export default function ExamAttemptPage() {
   // Auto-vanish countdown timer for broadcast announcements
   useEffect(() => {
     if (!broadcastNotice) return;
-    setBroadcastSecondsLeft(broadcastNotice.durationSec);
+    const resetTimer = window.setTimeout(
+      () => setBroadcastSecondsLeft(broadcastNotice.durationSec),
+      0,
+    );
 
     const interval = setInterval(() => {
       setBroadcastSecondsLeft((prev) => {
@@ -401,7 +556,10 @@ export default function ExamAttemptPage() {
       });
     }, 1000);
 
-    return () => clearInterval(interval);
+    return () => {
+      window.clearTimeout(resetTimer);
+      clearInterval(interval);
+    };
   }, [broadcastNotice]);
 
   // Real-Time Socket Connection (interventions, broadcasts, heartbeat)
@@ -414,7 +572,7 @@ export default function ExamAttemptPage() {
     socket.emit("join_sitting", sittingId);
 
     // Instant Interventions from Invigilator (De-duplicated to show strictly once)
-    const handleIntervene = (data: any) => {
+    const handleIntervene = (data: StudentInterventionPayload) => {
       if (data.attemptId && attemptId && data.attemptId !== attemptId) return;
 
       if (data.action === "MESSAGE") {
@@ -453,7 +611,7 @@ export default function ExamAttemptPage() {
       }
     };
 
-    const handleBroadcast = (data: any) => {
+    const handleBroadcast = (data: StudentBroadcastPayload) => {
       const msg = String(data?.message || data?.text || "").trim();
       if (!msg) return;
       const id = String(data?.id || `broadcast-${data?.sentAt || ""}-${msg}`);
@@ -464,12 +622,12 @@ export default function ExamAttemptPage() {
       setBroadcastNotice({
         id,
         message: msg,
-        title: data?.title || "Quiz Broadcast Notice",
+        title: typeof data?.title === "string" && data.title ? data.title : "Quiz Broadcast Notice",
         durationSec: 8,
       });
     };
 
-    const handleExtendAll = (data: any) => {
+    const handleExtendAll = (data: Pick<StudentInterventionPayload, "minutes">) => {
       const minutes = Number(data?.minutes);
       if (Number.isFinite(minutes) && minutes > 0) {
         setRemainingSec((prev) => prev + minutes * 60);
@@ -497,8 +655,9 @@ export default function ExamAttemptPage() {
   const isWindowLive = useMemo(() => {
     if (remainingSec <= 0) return false;
     if (!endsAt) return true;
-    return Date.now() <= endsAt.getTime();
-  }, [remainingSec, endsAt]);
+    if (clockNow === null) return true;
+    return clockNow <= endsAt.getTime();
+  }, [remainingSec, endsAt, clockNow]);
 
   // Timer format (HH:MM:SS or MM:SS)
   const formatTimer = (totalSeconds: number) => {
@@ -705,21 +864,31 @@ export default function ExamAttemptPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [activeTool, calcExpr, calcResult]);
 
-  // Save answer to server with debounced coalescing for high concurrency
+  // Save answer to server with debounced coalescing for high concurrency.
+  // Each request remains tracked until its HTTP write finishes so submit can
+  // flush both delayed timers and requests already in flight.
   const saveAnswerToServer = useCallback(
     (qPos: number, newSelected: number[], isFlag: boolean) => {
-      if (!attemptId) return;
+      if (!attemptId || submissionInFlightRef.current) return;
 
       const targetQ = questions[qPos - 1];
       if (!targetQ) return;
 
+      const previous = pendingAnswerSaves.current.get(qPos);
+      if (previous) previous.cancelled = true;
       setSaveStatus("saving");
 
-      // Clear any pending timer for this question to avoid sending rapid multi-clicks
-      const existingTimer = pendingSaveTimers.current.get(qPos);
-      if (existingTimer) clearTimeout(existingTimer);
-
-      const timer = setTimeout(async () => {
+      const request = {} as PendingAnswerSave;
+      request.timer = null;
+      request.releaseTimer = null;
+      request.cancelled = false;
+      request.send = async () => {
+        if (request.cancelled) {
+          if (pendingAnswerSaves.current.get(qPos) === request) {
+            pendingAnswerSaves.current.delete(qPos);
+          }
+          return;
+        }
         try {
           await apiClient(`/student/attempts/${attemptId}/answer`, {
             method: "POST",
@@ -733,14 +902,38 @@ export default function ExamAttemptPage() {
         } catch {
           setSaveStatus("error");
         } finally {
-          pendingSaveTimers.current.delete(qPos);
+          if (pendingAnswerSaves.current.get(qPos) === request) {
+            pendingAnswerSaves.current.delete(qPos);
+          }
         }
-      }, 200);
+      };
 
-      pendingSaveTimers.current.set(qPos, timer);
+      const delay = new Promise<void>((resolve) => {
+        request.releaseTimer = resolve;
+        request.timer = setTimeout(() => {
+          request.timer = null;
+          request.releaseTimer = null;
+          resolve();
+        }, 200);
+      });
+      request.promise = (previous?.promise ?? Promise.resolve())
+        .then(() => delay)
+        .then(request.send);
+      pendingAnswerSaves.current.set(qPos, request);
     },
     [attemptId, questions]
   );
+
+  const flushPendingAnswerSaves = useCallback(async () => {
+    const requests = [...pendingAnswerSaves.current.values()];
+    for (const request of requests) {
+      if (request.timer) clearTimeout(request.timer);
+      request.timer = null;
+      request.releaseTimer?.();
+      request.releaseTimer = null;
+    }
+    await Promise.all(requests.map((request) => request.promise));
+  }, []);
 
   const handleSelectOption = (pos: number) => {
     const qObj = questions[currentQuestion - 1];
@@ -844,10 +1037,12 @@ export default function ExamAttemptPage() {
 
   // Multiple Sections Intro trigger when paper is loaded
   useEffect(() => {
-    if (!loading && !loadError && questions.length > 0 && hasMultipleSections && !hasCheckedIntro.current) {
-      hasCheckedIntro.current = true;
-      setShowMultipleSectionsIntro(true);
+    if (loading || loadError || questions.length === 0 || !hasMultipleSections || hasCheckedIntro.current) {
+      return;
     }
+    hasCheckedIntro.current = true;
+    const introTimer = window.setTimeout(() => setShowMultipleSectionsIntro(true), 0);
+    return () => window.clearTimeout(introTimer);
   }, [loading, loadError, questions.length, hasMultipleSections]);
 
   const handleFinishCurrentSection = useCallback(() => {
@@ -900,10 +1095,12 @@ export default function ExamAttemptPage() {
 
   // Submission handlers
   const handleFinalSubmit = async () => {
-    if (!attemptId || isSubmitting) return;
+    if (!attemptId || submissionInFlightRef.current) return;
 
     try {
+      submissionInFlightRef.current = true;
       setIsSubmitting(true);
+      await flushPendingAnswerSaves();
       const res = await apiClient<{
         data: {
           refCode: string;
@@ -919,17 +1116,25 @@ export default function ExamAttemptPage() {
 
       const refCode = res.data?.refCode || "";
       router.push(`/student/quiz/${sittingId}/done?cause=manual&ref=${encodeURIComponent(refCode)}`);
-    } catch (err: any) {
-      setProctorMessage(err?.message || "Failed to submit quiz. Please try again or inform your host.");
+    } catch (err: unknown) {
+      submissionInFlightRef.current = false;
+      const apiError = err as ApiError;
+      if (["ATTEMPT_CLOSED", "ATTEMPT_NOT_ACTIVE", "EXAM_ALREADY_TAKEN"].includes(apiError.code ?? "")) {
+        router.push(`/student/quiz/${sittingId}/done?cause=auto`);
+        return;
+      }
+      setProctorMessage(apiError.message || "Failed to submit quiz. Please try again or inform your host.");
       setIsSubmitting(false);
     }
   };
 
-  const handleAutoSubmit = async () => {
-    if (!attemptId || isSubmitting) return;
+  const handleAutoSubmit = useCallback(async () => {
+    if (!attemptId || submissionInFlightRef.current) return;
 
     try {
+      submissionInFlightRef.current = true;
       setIsSubmitting(true);
+      await flushPendingAnswerSaves();
       const res = await apiClient<{
         data: {
           refCode: string;
@@ -943,30 +1148,22 @@ export default function ExamAttemptPage() {
       );
       const refCode = res.data?.refCode || "";
       router.push(`/student/quiz/${sittingId}/done?cause=auto&ref=${encodeURIComponent(refCode)}`);
-    } catch {
-      router.push(`/student/quiz/${sittingId}/done?cause=auto`);
-    }
-  };
-
-  const handleAutoSubmitAndLogout = async () => {
-    if (!attemptId) return;
-    try {
-      setIsSubmitting(true);
-      await apiClient(`/student/attempts/${attemptId}/submit`, {
-        method: "POST",
-        body: JSON.stringify({ endedReason: "AUTO_SUBMIT" }),
-      }).catch(() => {});
-      // Clear authentication session
-      await apiClient(`/auth/logout`, { method: "POST" }).catch(() => {});
-      if (typeof window !== "undefined") {
-        localStorage.removeItem("bytecraft_auth_token");
-        sessionStorage.clear();
+    } catch (err: unknown) {
+      submissionInFlightRef.current = false;
+      autoSubmitStartedRef.current = false;
+      setIsSubmitting(false);
+      const apiError = err as ApiError;
+      if (["ATTEMPT_CLOSED", "ATTEMPT_NOT_ACTIVE", "EXAM_ALREADY_TAKEN"].includes(apiError.code ?? "")) {
+        router.push(`/student/quiz/${sittingId}/done?cause=auto`);
+      } else {
+        setProctorMessage("We could not confirm the automatic submission. Check your connection and try again.");
       }
-      router.push(`/login?reason=tab_switch_terminated`);
-    } catch {
-      router.push(`/login?reason=tab_switch_terminated`);
     }
-  };
+  }, [attemptId, sittingId, router, flushPendingAnswerSaves]);
+
+  useEffect(() => {
+    autoSubmitHandlerRef.current = handleAutoSubmit;
+  }, [handleAutoSubmit]);
 
   if (loading) {
     return (
@@ -1737,15 +1934,13 @@ export default function ExamAttemptPage() {
               </button>
             </div>
 
-            {paperInstructions && (
+            {paperInstructions !== null && paperInstructions !== undefined && (
               <div className="p-4 rounded-2xl bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 space-y-2">
                 <h4 className="font-bold text-xs uppercase tracking-wider text-blue-900 dark:text-blue-200">
                   Examiner Special Instructions
                 </h4>
                 <div className="text-xs text-blue-950 dark:text-blue-100 whitespace-pre-wrap leading-relaxed">
-                  {typeof paperInstructions === "string"
-                    ? paperInstructions
-                    : paperInstructions?.text || paperInstructions?.general || JSON.stringify(paperInstructions, null, 2)}
+                  {instructionDisplay(paperInstructions)}
                 </div>
               </div>
             )}
@@ -1760,7 +1955,7 @@ export default function ExamAttemptPage() {
               <li className="flex items-start gap-2.5">
                 <div className="w-1.5 h-1.5 rounded-full bg-blue-600 dark:bg-blue-400 mt-2 shrink-0" />
                 <span>
-                  Switching browser tabs or minimizing the test window triggers anti-cheat warnings. On the 3rd infraction, your quiz will automatically submit and log you out.
+                  Switching browser tabs or minimizing the test window triggers anti-cheat warnings. When you reach {tabSwitchLimit} infractions, your quiz will automatically submit and access will be locked until an admin grants a retake.
                 </span>
               </li>
               <li className="flex items-start gap-2.5">
@@ -1793,9 +1988,9 @@ export default function ExamAttemptPage() {
 
             <div className="text-center space-y-2">
               <h3 className="text-xl font-black text-rose-600">
-                {tabWarningModal === 3
-                  ? "Tab Switch Limit Reached (3 of 3)"
-                  : `Tab Switch Warning (${tabWarningModal} of 3)`}
+                {tabWarningModal >= tabSwitchLimit
+                  ? `Tab Switch Limit Reached (${tabSwitchLimit} of ${tabSwitchLimit})`
+                  : `Tab Switch Warning (${tabWarningModal} of ${tabSwitchLimit})`}
               </h3>
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                 {tabWarningModal === 1 && (

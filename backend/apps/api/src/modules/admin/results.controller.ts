@@ -7,6 +7,7 @@ import { actorFrom, writeAudit } from '../../lib/audit';
 import { pageMeta, pageShape, sendCsv, toCsv, uuidParam } from '../../lib/http';
 import { notifyUsers } from '../../lib/notify';
 import { readSelectedPositions } from '../public-exams/scoring';
+import { isSittingPastClose, sittingCloseForAttempt } from '../../lib/exam-policy';
 
 const listQuery = z.object({
   ...pageShape,
@@ -17,7 +18,9 @@ const listQuery = z.object({
 interface SittingRow {
   id: string;
   startsAt: Date;
-  endsAt: Date;
+  endsAt: Date | null;
+  effectiveClose: Date | null;
+  activeAttempts: number;
   status: string;
   examTitle: string;
   courseCode: string;
@@ -38,6 +41,8 @@ const present = (s: SittingRow) => {
     examTitle: s.examTitle,
     startsAt: s.startsAt,
     endsAt: s.endsAt,
+    effectiveCloseAt: s.effectiveClose,
+    activeAttempts: s.activeAttempts,
     sittingStatus: s.status,
     scripts: s.scripts,
     flags: s.flags,
@@ -70,9 +75,12 @@ export const listResults = async (req: Request, res: Response) => {
       startsAt: true,
       endsAt: true,
       status: true,
+      isPublic: true,
       exam: {
         select: {
           title: true,
+          audience: true,
+          publicClosesAt: true,
           course: { select: { code: true, title: true } },
         },
       },
@@ -91,11 +99,12 @@ export const listResults = async (req: Request, res: Response) => {
 
   const ids = sittings.map((s) => s.id);
   const statsRows = ids.length
-    ? await prisma.$queryRaw<{ sitting_id: string; scripts: number; flags: number; not_released: number }[]>`
+    ? await prisma.$queryRaw<{ sitting_id: string; scripts: number; flags: number; not_released: number; active_attempts: number }[]>`
         SELECT s.id AS sitting_id,
                COUNT(DISTINCT r.id)::int AS scripts,
                COUNT(DISTINCT f.id)::int AS flags,
-               COUNT(DISTINCT CASE WHEN r.status <> 'RELEASED' THEN r.id END)::int AS not_released
+               COUNT(DISTINCT CASE WHEN r.status <> 'RELEASED' THEN r.id END)::int AS not_released,
+               COUNT(DISTINCT CASE WHEN a.status IN ('IN_PROGRESS', 'PAUSED') THEN a.id END)::int AS active_attempts
           FROM sittings s
           LEFT JOIN attempts a ON a.sitting_id = s.id
           LEFT JOIN results r ON r.attempt_id = a.id AND r.is_current = true
@@ -112,6 +121,12 @@ export const listResults = async (req: Request, res: Response) => {
       id: s.id,
       startsAt: s.startsAt,
       endsAt: s.endsAt,
+      effectiveClose: sittingCloseForAttempt({
+        isPublic: s.isPublic,
+        endsAt: s.endsAt,
+        exam: { audience: s.exam.audience, publicClosesAt: s.exam.publicClosesAt },
+      }),
+      activeAttempts: stat?.active_attempts ?? 0,
       status: s.status,
       examTitle: s.exam.title,
       courseCode: s.exam.course?.code ?? null,
@@ -156,7 +171,15 @@ async function loadSitting(sittingId: string) {
       status: true,
       startsAt: true,
       endsAt: true,
-      exam: { select: { title: true, course: { select: { code: true, title: true } } } },
+      isPublic: true,
+      exam: {
+        select: {
+          title: true,
+          audience: true,
+          publicClosesAt: true,
+          course: { select: { code: true, title: true } },
+        },
+      },
     },
   });
   if (!sitting) throw Errors.notFound('Sitting');
@@ -221,26 +244,45 @@ export const releaseResults = async (req: Request, res: Response) => {
   const actor = actorFrom(req, res);
   const { sitting } = await loadSitting(sittingId);
 
-  // Guard: results can ONLY be released after the exam has officially concluded.
-  const now = new Date();
-  if (now < sitting.endsAt && sitting.status !== 'CLOSED') {
-    throw Errors.badRequest(
-      'EXAM_NOT_CONCLUDED',
-      `Results cannot be released while the examination is still active or ongoing. The exam is scheduled until ${sitting.endsAt.toLocaleTimeString('en-NG', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Africa/Lagos' })}. Results can only be released after the exam has concluded.`,
-    );
-  }
-
-  const activeAttempts = await prisma.attempt.count({
-    where: { sittingId, status: 'IN_PROGRESS' },
-  });
-  if (activeAttempts > 0 && now < sitting.endsAt) {
-    throw Errors.badRequest(
-      'CANDIDATES_ACTIVE',
-      `There are currently ${activeAttempts} candidate(s) still writing this examination. Results cannot be released until all candidate sittings have concluded.`,
-    );
-  }
-
   const batch = await prisma.$transaction(async (tx) => {
+    // Starts and administrative closes also lock the sitting. Re-check the
+    // window and active candidates under that lock so neither can race release.
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${sittingId} FOR UPDATE`;
+    const lockedSitting = await tx.sitting.findUnique({
+      where: { id: sittingId },
+      select: {
+        status: true,
+        endsAt: true,
+        isPublic: true,
+        exam: { select: { audience: true, publicClosesAt: true } },
+      },
+    });
+    if (!lockedSitting) throw Errors.notFound('Sitting');
+
+    const now = new Date();
+    const effectiveClose = sittingCloseForAttempt(lockedSitting);
+    const windowIsActive = lockedSitting.status !== 'CLOSED' && lockedSitting.status !== 'CANCELLED' &&
+      !isSittingPastClose(effectiveClose, now);
+    if (windowIsActive) {
+      const closeLabel = effectiveClose
+        ? `The exam is scheduled until ${effectiveClose.toLocaleTimeString('en-NG', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Africa/Lagos' })}.`
+        : 'This exam has no automatic closing time and must be closed by an administrator.';
+      throw Errors.badRequest(
+        'EXAM_NOT_CONCLUDED',
+        `Results cannot be released while the examination is still active or ongoing. ${closeLabel} Results can only be released after the exam has concluded.`,
+      );
+    }
+
+    const activeAttempts = await tx.attempt.count({
+      where: { sittingId, status: { in: ['IN_PROGRESS', 'PAUSED'] } },
+    });
+    if (activeAttempts > 0) {
+      throw Errors.badRequest(
+        'CANDIDATES_ACTIVE',
+        `There are currently ${activeAttempts} candidate(s) still writing this examination. Results cannot be released until all candidate sittings have concluded.`,
+      );
+    }
+
     const existing = await tx.resultBatch.findUnique({ where: { sittingId } });
     const current = existing?.status ?? 'PENDING';
     if (current === 'RELEASED') {
@@ -335,9 +377,12 @@ export const getSittingResults = async (req: Request, res: Response) => {
       startsAt: true,
       endsAt: true,
       status: true,
+      isPublic: true,
       exam: {
         select: {
           title: true,
+          audience: true,
+          publicClosesAt: true,
           course: { select: { code: true, title: true } },
           subject: { select: { name: true } },
         },
@@ -392,6 +437,7 @@ export const getSittingResults = async (req: Request, res: Response) => {
         courseTitle: sitting.exam.course?.title ?? sitting.exam.title,
         startsAt: sitting.startsAt,
         endsAt: sitting.endsAt,
+        effectiveCloseAt: sittingCloseForAttempt(sitting),
         status: sitting.status,
       },
       stats: {
@@ -720,31 +766,43 @@ export const overrideScore = async (req: Request, res: Response) => {
     throw Errors.conflict('STALE_RESULT', 'This result has already been superseded by a newer score version.');
   }
 
-  const maxScore = Number(currentResult.maxScore);
-  if (body.newRawScore > maxScore) {
-    throw Errors.badRequest('SCORE_EXCEEDS_MAX', `New score (${body.newRawScore}) cannot exceed the exam max score (${maxScore}).`);
-  }
-
-  const percent = maxScore > 0 ? Math.round((body.newRawScore / maxScore) * 10000) / 100 : 0;
-  const bands = await prisma.gradeBand.findMany({ orderBy: { minPercent: 'desc' } });
-  const grade =
-    bands.find((b) => percent >= Number(b.minPercent))?.grade ??
-    GRADE_FALLBACK.find((b) => percent >= b.min)?.grade ?? 'F';
-
+  const sittingId = currentResult.attempt.sittingId;
+  const attemptId = currentResult.attemptId;
   const updatedResult = await prisma.$transaction(async (tx) => {
+    // Release and score overrides must use the same sitting/attempt lock order.
+    // Re-read after waiting so a concurrent rescore cannot make this override
+    // operate on a stale current version.
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${sittingId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM attempts WHERE id = ${attemptId} FOR UPDATE`;
+    const lockedResult = await tx.result.findUnique({ where: { id: resultId } });
+    if (!lockedResult) throw Errors.notFound('Result');
+    if (!lockedResult.isCurrent) {
+      throw Errors.conflict('STALE_RESULT', 'This result has already been superseded by a newer score version.');
+    }
+
+    const maxScore = Number(lockedResult.maxScore);
+    if (body.newRawScore > maxScore) {
+      throw Errors.badRequest('SCORE_EXCEEDS_MAX', `New score (${body.newRawScore}) cannot exceed the exam max score (${maxScore}).`);
+    }
+    const percent = maxScore > 0 ? Math.round((body.newRawScore / maxScore) * 10000) / 100 : 0;
+    const bands = await tx.gradeBand.findMany({ orderBy: { minPercent: 'desc' } });
+    const grade =
+      bands.find((b) => percent >= Number(b.minPercent))?.grade ??
+      GRADE_FALLBACK.find((b) => percent >= b.min)?.grade ?? 'F';
+
     // 1. Mark previous result inactive
     await tx.result.update({
-      where: { id: currentResult.id },
+      where: { id: lockedResult.id },
       data: { isCurrent: false },
     });
 
     // 2. Insert new AMENDED result version
     const nextResult = await tx.result.create({
       data: {
-        attemptId: currentResult.attemptId,
-        scoreVersion: currentResult.scoreVersion + 1,
+        attemptId: lockedResult.attemptId,
+        scoreVersion: lockedResult.scoreVersion + 1,
         rawScore: new Prisma.Decimal(body.newRawScore),
-        maxScore: currentResult.maxScore,
+        maxScore: lockedResult.maxScore,
         percent: new Prisma.Decimal(percent),
         grade,
         status: 'AMENDED',
@@ -755,8 +813,8 @@ export const overrideScore = async (req: Request, res: Response) => {
     // 3. Insert into score_changes audit table
     await tx.scoreChange.create({
       data: {
-        resultId: currentResult.id,
-        oldScore: currentResult.rawScore,
+        resultId: lockedResult.id,
+        oldScore: lockedResult.rawScore,
         newScore: new Prisma.Decimal(body.newRawScore),
         reason: body.reason || 'Administrative score adjustment',
         createdBy: actor.actorId,
@@ -768,11 +826,11 @@ export const overrideScore = async (req: Request, res: Response) => {
     await writeAudit(tx, actor, {
       action: 'result.override_score',
       targetType: 'Result',
-      targetId: currentResult.id,
+      targetId: lockedResult.id,
       before: {
-        rawScore: Number(currentResult.rawScore),
-        percent: Number(currentResult.percent),
-        grade: currentResult.grade,
+        rawScore: Number(lockedResult.rawScore),
+        percent: Number(lockedResult.percent),
+        grade: lockedResult.grade,
       },
       after: {
         newResultId: nextResult.id,
@@ -786,7 +844,7 @@ export const overrideScore = async (req: Request, res: Response) => {
     // 5. If batch was already approved or released, reset to PENDING so senate/exam office can verify
     await tx.resultBatch.updateMany({
       where: {
-        sitting: { attempts: { some: { id: currentResult.attemptId } } },
+        sitting: { attempts: { some: { id: lockedResult.attemptId } } },
         status: { in: ['APPROVED', 'RELEASED'] },
       },
       data: { status: 'PENDING', releasedAt: null, releasedBy: null },

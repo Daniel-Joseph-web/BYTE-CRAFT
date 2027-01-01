@@ -11,6 +11,7 @@ import { getGroup } from '../../lib/settings';
 import { lagosDateTime, notifyUsers } from '../../lib/notify';
 import { publishRealtimeEvent } from '../../lib/realtime';
 import { closeExpiredSittings } from '../student/student.service';
+import { scoreAttempt, handleClosedAttemptError } from '../public-exams/scoring';
 import { env } from '../../config/env';
 
 const sittingInclude = {
@@ -34,7 +35,12 @@ const sittingInclude = {
   invigilators: {
     select: { user: { select: { id: true, names: true } } },
   },
-  _count: { select: { students: true, attempts: true } },
+  _count: {
+    select: {
+      students: true,
+      attempts: { where: { status: { not: 'NOT_STARTED' } } },
+    },
+  },
 } satisfies Prisma.SittingInclude;
 
 type SittingRow = Prisma.SittingGetPayload<{ include: typeof sittingInclude }>;
@@ -221,14 +227,14 @@ const hashAccessCode = (code: string) => bcrypt.hash(code, 10);
  * Multiple internal and public exams can be scheduled simultaneously across courses,
  * modules, venues, or parallel online sessions without conflict.
  */
-async function assertNoSittingOverlap(_startsAt: Date, _endsAt: Date, _excludeId?: string, _client?: any) {
+async function assertNoSittingOverlap(_startsAt: Date, _endsAt: Date | null, _excludeId?: string, _client?: any) {
   // Allow multiple concurrent examinations (internal or public) without artificial clash limits
 }
 
 async function assertInvigilatorsFree(
   userIds: string[],
   startsAt: Date,
-  endsAt: Date,
+  endsAt: Date | null,
   excludeId?: string,
   client?: any,
 ) {
@@ -241,8 +247,8 @@ async function assertInvigilatorsFree(
         isPublic: false,
         status: { not: 'CANCELLED' },
         ...(excludeId ? { id: { not: excludeId } } : {}),
-        startsAt: { lt: endsAt },
-        endsAt: { gt: startsAt },
+        ...(endsAt ? { startsAt: { lt: endsAt } } : {}),
+        OR: [{ endsAt: null }, { endsAt: { gt: startsAt } }],
       },
     },
     select: { user: { select: { names: true } } },
@@ -258,7 +264,7 @@ async function assertInvigilatorsFree(
 const createSchema = z.object({
   examId: z.uuid(),
   startsAt: z.iso.datetime({ offset: true }),
-  endsAt: z.iso.datetime({ offset: true }).optional(),
+  endsAt: z.iso.datetime({ offset: true }).nullable().optional(),
   durationMin: z.number().int().min(5).max(600).optional(),
   // Kept optional for older clients; the timetable no longer asks for a venue.
   venueId: z.uuid().optional(),
@@ -313,11 +319,9 @@ export const createSitting = async (req: Request, res: Response) => {
 
   const startsAt = new Date(body.startsAt);
   if (Number.isNaN(startsAt.getTime())) throw Errors.badRequest('INVALID_DATE', 'Enter a valid start date and time.');
-  const endsAt = body.endsAt
-    ? new Date(body.endsAt)
-    : new Date(startsAt.getTime() + sittingDuration * 60_000);
-  if (Number.isNaN(endsAt.getTime()) || endsAt <= startsAt) {
-    throw Errors.badRequest('INVALID_WINDOW', 'The exam window end time must be after the start time.');
+  const endsAt = body.endsAt ? new Date(body.endsAt) : null;
+  if (endsAt && (Number.isNaN(endsAt.getTime()) || endsAt <= startsAt)) {
+    throw Errors.badRequest('INVALID_WINDOW', 'The exam closing date and time must be after the start time.');
   }
   if (startsAt.getTime() < Date.now() - 5 * 60_000) {
     throw Errors.badRequest('START_IN_PAST', 'The start time is in the past.');
@@ -526,7 +530,7 @@ export const createSitting = async (req: Request, res: Response) => {
 
 const updateSchema = z.object({
   startsAt: z.iso.datetime({ offset: true }).optional(),
-  endsAt: z.iso.datetime({ offset: true }).optional(),
+  endsAt: z.iso.datetime({ offset: true }).nullable().optional(),
   durationMin: z.number().int().min(5).max(600).optional(),
   invigilatorIds: z.array(z.uuid()).max(20).optional(),
   deliveryMode: z.enum(['LAB', 'REMOTE']).optional(),
@@ -547,6 +551,7 @@ export const updateSitting = async (req: Request, res: Response) => {
         select: {
           title: true,
           durationMin: true,
+          audience: true,
           course: { select: { code: true } },
           subject: { select: { name: true } },
         },
@@ -566,13 +571,12 @@ export const updateSitting = async (req: Request, res: Response) => {
 
   // Exam duration cannot be changed here; it is set by the exam author on the Exam.
   const durationMin = sitting.exam.durationMin ?? sitting.durationMin;
-  const endsAt = body.endsAt
-    ? new Date(body.endsAt)
-    : (body.startsAt && sitting.endsAt > startsAt
-      ? sitting.endsAt
-      : new Date(startsAt.getTime() + durationMin * 60_000));
-  if (Number.isNaN(endsAt.getTime()) || endsAt <= startsAt) {
-    throw Errors.badRequest('INVALID_WINDOW', 'The exam window end time must be after the start time.');
+  const hasEndsAtUpdate = Object.prototype.hasOwnProperty.call(body, 'endsAt');
+  const endsAt = hasEndsAtUpdate
+    ? (body.endsAt ? new Date(body.endsAt) : null)
+    : sitting.endsAt;
+  if (endsAt && (Number.isNaN(endsAt.getTime()) || endsAt <= startsAt)) {
+    throw Errors.badRequest('INVALID_WINDOW', 'The exam closing date and time must be after the start time.');
   }
   const examLabel = sitting.exam.course
     ? sitting.exam.course.code
@@ -581,7 +585,9 @@ export const updateSitting = async (req: Request, res: Response) => {
   // Only a real move or re-duration is worth telling candidates about;
   // editing Seb settings must not produce noise.
   const scheduleChanged =
-    startsAt.getTime() !== sitting.startsAt.getTime() || durationMin !== sitting.durationMin;
+    startsAt.getTime() !== sitting.startsAt.getTime() ||
+    durationMin !== sitting.durationMin ||
+    (endsAt?.getTime() ?? null) !== (sitting.endsAt?.getTime() ?? null);
 
   const data: Prisma.SittingUpdateInput = {
     startsAt,
@@ -597,6 +603,12 @@ export const updateSitting = async (req: Request, res: Response) => {
     await assertNoSittingOverlap(startsAt, endsAt, id, tx);
     if (body.invigilatorIds) await assertInvigilatorsFree(body.invigilatorIds, startsAt, endsAt, id, tx);
     await tx.sitting.update({ where: { id }, data });
+    if (sitting.isPublic || sitting.exam.audience === 'PUBLIC') {
+      await tx.exam.update({
+        where: { id: sitting.examId },
+        data: { publicOpensAt: startsAt, publicClosesAt: endsAt },
+      });
+    }
     if (body.invigilatorIds) {
       await tx.sittingInvigilator.deleteMany({ where: { sittingId: id } });
       if (body.invigilatorIds.length) {
@@ -1050,6 +1062,13 @@ const transition = async (
   const actor = actorFrom(req, res);
 
   const updated = await prisma.$transaction(async (tx) => {
+    const lockTarget = await tx.sitting.findUnique({
+      where: { id },
+      select: { examId: true },
+    });
+    if (!lockTarget) throw Errors.notFound('Sitting');
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${id} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM exams WHERE id = ${lockTarget.examId} FOR UPDATE`;
     const sitting = await tx.sitting.findUnique({
       where: { id },
       select: {
@@ -1082,13 +1101,24 @@ const transition = async (
       throw Errors.conflict('INVALID_TRANSITION', 'This sitting can no longer be cancelled.');
     }
 
-    const after = await tx.sitting.update({ where: { id }, data: { status: to } });
+    let activeAttempts: { id: string }[] = [];
     if (to === 'CLOSED' || to === 'CANCELLED') {
-      await tx.attempt.updateMany({
+      activeAttempts = await tx.attempt.findMany({
         where: { sittingId: id, status: { in: ['IN_PROGRESS', 'PAUSED'] } },
-        data: { status: 'TERMINATED', endedReason: 'INVIGILATOR_END', submittedAt: new Date() },
+        select: { id: true },
       });
+      for (const attempt of activeAttempts) {
+        try {
+          await scoreAttempt(tx, attempt.id, { auto: true, endedReason: 'INVIGILATOR_END' });
+        } catch (error) {
+          // A concurrent submit may already have committed the result. Any
+          // other scoring failure must roll back the sitting transition.
+          await handleClosedAttemptError(error, tx, attempt.id);
+        }
+      }
     }
+
+    const after = await tx.sitting.update({ where: { id }, data: { status: to } });
     await writeAudit(tx, actor, {
       action: `sitting.${to.toLowerCase()}`,
       targetType: 'Sitting',
@@ -1171,14 +1201,31 @@ export const deleteSitting = async (req: Request, res: Response) => {
         },
       },
       batches: { select: { id: true } },
-      _count: { select: { attempts: true, incidents: true } },
+      attempts: {
+        where: {
+          status: 'NOT_STARTED',
+          OR: [
+            { questions: { some: {} } },
+            { answers: { some: {} } },
+            { results: { some: {} } },
+          ],
+        },
+        select: { id: true },
+        take: 1,
+      },
+      _count: {
+        select: {
+          attempts: { where: { status: { not: 'NOT_STARTED' } } },
+          incidents: true,
+        },
+      },
     },
   });
   if (!sitting) throw Errors.notFound('Sitting');
   if (sitting.status === 'OPEN') {
     throw Errors.conflict('SITTING_OPEN', 'Close the sitting before deleting it.');
   }
-  if (sitting._count.attempts || sitting._count.incidents || sitting.batches) {
+  if (sitting._count.attempts || sitting._count.incidents || sitting.batches.length || sitting.attempts.length) {
     throw Errors.conflict(
       'IN_USE',
       'This sitting has attempts, incidents or result batches. Cancel it instead of deleting.',
@@ -1346,6 +1393,8 @@ export const getSittingAttendance = async (req: Request, res: Response) => {
         orderBy: [{ student: { names: 'asc' } }],
       },
       attempts: {
+        where: { status: { not: 'NOT_STARTED' } },
+        orderBy: { attemptNo: 'desc' },
         select: {
           id: true,
           studentId: true,
@@ -1388,7 +1437,7 @@ export const getSittingAttendance = async (req: Request, res: Response) => {
     id: sitting.id,
     sittingId: sitting.id,
     startsAt: sitting.startsAt.toISOString(),
-    endsAt: sitting.endsAt.toISOString(),
+    endsAt: sitting.endsAt?.toISOString() ?? null,
     status: sitting.status,
     venue: sitting.venue ?? sitting.venueRef?.name ?? 'CBT Centre',
     courseCode: sitting.exam.course?.code ?? sitting.exam.subject?.name ?? 'EXAM',

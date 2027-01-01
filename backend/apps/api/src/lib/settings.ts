@@ -1,5 +1,7 @@
 import { z } from 'zod';
+import { Prisma } from '@bytecraft/db';
 import { prisma } from './prisma';
+import { resolveTabSwitchLimit } from './exam-policy';
 
 const cidr = z
   .string()
@@ -36,7 +38,7 @@ export const settingSchemas = {
       autoSubmitOnExpiry: z.boolean(),
       lateLoginGraceMins: z.number().int().min(0).max(120),
       lateLoginCutoffMins: z.number().int().min(0).max(240),
-      tabSwitchLimit: z.number().int().min(0).max(20),
+      tabSwitchLimit: z.number().int().min(1).max(20),
       antiCheatEnabled: z.boolean().default(true),
       shuffleQuestions: z.boolean(),
       shuffleOptions: z.boolean(),
@@ -93,7 +95,7 @@ export const SETTING_DEFAULTS: Settings = {
     autoSubmitOnExpiry: true,
     lateLoginGraceMins: 15,
     lateLoginCutoffMins: 30,
-    tabSwitchLimit: 2,
+    tabSwitchLimit: 3,
     antiCheatEnabled: true,
     shuffleQuestions: true,
     shuffleOptions: true,
@@ -116,14 +118,24 @@ export const SETTING_DEFAULTS: Settings = {
 const cache = new Map<SettingGroup, { at: number; value: unknown }>();
 const TTL_MS = 15_000;
 
-export async function getGroup<K extends SettingGroup>(group: K): Promise<Settings[K]> {
-  const hit = cache.get(group);
+export async function getGroup<K extends SettingGroup>(
+  group: K,
+  client: Prisma.TransactionClient | typeof prisma = prisma,
+): Promise<Settings[K]> {
+  // A transaction must read its own database snapshot. In particular, do not
+  // return or populate the process-wide cache from a transactional read.
+  const transactional = client !== prisma;
+  const hit = transactional ? undefined : cache.get(group);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.value as Settings[K];
-  const row = await prisma.setting.findUnique({ where: { key: group } });
+  const row = await client.setting.findUnique({ where: { key: group } });
   const stored = (row?.value as Record<string, unknown> | undefined) ?? {};
-  const parsed = settingSchemas[group].safeParse({ ...SETTING_DEFAULTS[group], ...stored });
+  const merged: Record<string, unknown> = { ...SETTING_DEFAULTS[group], ...stored };
+  // Older installations allowed zero. Reconcile just this field so an old
+  // invalid value cannot reset unrelated exam settings.
+  if (group === 'exam') merged.tabSwitchLimit = resolveTabSwitchLimit(merged.tabSwitchLimit);
+  const parsed = settingSchemas[group].safeParse(merged);
   const value = (parsed.success ? parsed.data : SETTING_DEFAULTS[group]) as Settings[K];
-  cache.set(group, { at: Date.now(), value });
+  if (!transactional) cache.set(group, { at: Date.now(), value });
   return value;
 }
 

@@ -41,7 +41,15 @@ type QuizWindow = {
   isPublic: boolean;
 };
 
-type Candidate = { id: string; user?: { names?: string }; score?: number | null };
+type Candidate = {
+  id: string;
+  status?: string;
+  attemptNo?: number;
+  tabSwitchCount?: number;
+  user?: { names?: string };
+  score?: number | null;
+  retakeGranted?: boolean;
+};
 
 const STATUS_BADGE: Record<string, string> = {
   DRAFT: "bg-gray-100 text-gray-600 border-gray-200",
@@ -121,11 +129,11 @@ export default function QuizControlsPage() {
     if (!retake || !selected) return;
     setGranting(true);
     try {
-      const res = await apiClient<{ data?: { message?: string } } | { message?: string }>(
+      const res = await apiClient<{ data?: { message?: string }; message?: string }>(
         "/admin/controls/retake",
         { method: "POST", body: JSON.stringify({ sittingId: retake.id, attemptId: selected }) },
       );
-      const msg = (res as any)?.data?.message ?? (res as any)?.message ?? "Retake granted — the candidate can retake this quiz now.";
+      const msg = res.data?.message ?? res.message ?? "Retake granted — the candidate can retake this quiz now.";
       toast.show(msg);
       setRetake(null);
       void windows.reload();
@@ -277,7 +285,7 @@ export default function QuizControlsPage() {
 
             <div className="flex-1 overflow-y-auto p-5 space-y-3">
               <p className="text-[13px] text-gray-600">
-                Pick the candidate that should take this quiz again. They get a fresh attempt on their next sign-in.
+                Pick the candidate’s latest completed attempt to authorize one fresh attempt. The previous answers and result stay available for review.
               </p>
               {loadingCandidates ? (
                 <div className="flex items-center gap-2 text-gray-500 text-sm py-6 justify-center">
@@ -308,7 +316,9 @@ export default function QuizControlsPage() {
                           {c.user?.names ?? "Candidate"}
                         </div>
                         <div className="text-[12px] text-gray-500">
-                          {c.score != null ? `Score ${c.score}` : "No score yet"}
+                          Attempt #{c.attemptNo ?? "—"} · {c.status ?? "Unknown"} · Focus losses: {c.tabSwitchCount ?? 0}
+                          {c.score != null ? ` · Score ${c.score}` : " · No score yet"}
+                          {c.retakeGranted ? " · Retake granted" : ""}
                         </div>
                       </div>
                     </label>

@@ -12,6 +12,7 @@ import { useApi } from "@/lib/useApi";
 import { apiDownload } from "@/lib/apiClient";
 import { ErrorBanner, errMessage } from "@/components/admin/ui";
 import { CandidateScriptModal } from "@/components/quiz/candidate-script-modal";
+import { useMounted } from "@/lib/useMounted";
 
 interface ResultRow {
   id: string;
@@ -63,10 +64,7 @@ export default function ExamResults() {
 
   const payload = results.data;
 
-  const [mounted, setMounted] = React.useState(false);
-  React.useEffect(() => {
-    setMounted(true);
-  }, []);
+  const mounted = useMounted();
 
   const totalScoredCandidates = React.useMemo(() => {
     return (payload?.distribution ?? []).reduce((sum, item) => sum + (item.count || 0), 0);

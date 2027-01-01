@@ -86,9 +86,10 @@ interface ExamDetail {
   requiresCode: boolean;
   publicOpensAt: string | null;
   publicClosesAt: string | null;
+  effectiveCloseAt: string | null;
   publishedAt: string | null;
   createdAt: string;
-  sittings: { id: string; startsAt: string; endsAt: string; status: string; venue?: string | null }[];
+  sittings: { id: string; startsAt: string; endsAt: string | null; status: string; venue?: string | null }[];
   sections: SectionRow[];
 }
 
@@ -591,7 +592,9 @@ export default function ExamPreview() {
             publicUrl: publicUrl,
             accessCode: exam.accessCode,
             startsAt: exam.sittings[0]?.startsAt ?? exam.publicOpensAt ?? null,
-            endsAt: exam.sittings[0]?.endsAt ?? exam.publicClosesAt ?? null,
+            endsAt: exam.effectiveCloseAt === undefined
+              ? exam.sittings[0]?.endsAt ?? exam.publicClosesAt ?? null
+              : exam.effectiveCloseAt,
             venue: exam.sittings[0]?.venue ?? null,
           }}
           onClose={() => setShowParticipationModal(false)}

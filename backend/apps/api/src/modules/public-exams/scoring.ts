@@ -1,6 +1,13 @@
 import { Prisma } from '@bytecraft/db';
 import { Errors } from '../../lib/errors';
 import { getGroup } from '../../lib/settings';
+import { prisma } from '../../lib/prisma';
+import {
+  attemptClosureReason,
+  InfractionPolicyLike,
+  resolveInfractionPolicy,
+  resolveScoreFinalization,
+} from '../../lib/exam-policy';
 
 export type GradeKey = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
 
@@ -91,10 +98,77 @@ async function loadBands(tx: Prisma.TransactionClient, settings: Prisma.JsonValu
 export async function scoreAttempt(
   tx: Prisma.TransactionClient,
   attemptId: string,
-  options: { auto: boolean; endedReason: 'STUDENT_SUBMIT' | 'AUTO_SUBMIT' | 'EXPIRED' },
+  options: {
+    auto: boolean;
+    endedReason: 'STUDENT_SUBMIT' | 'AUTO_SUBMIT' | 'EXPIRED' | 'INVIGILATOR_END';
+    policy?: InfractionPolicyLike;
+  },
 ): Promise<ScoreSummary> {
-  const attempt = await tx.attempt.findUnique({
+  // Lock before reading metadata so a concurrent extension or focus event cannot
+  // change the deadline/strike state between the decision and the status claim.
+  await tx.$queryRaw`SELECT id FROM attempts WHERE id = ${attemptId} FOR UPDATE`;
+  const metadata = await tx.attempt.findUnique({
     where: { id: attemptId },
+    select: {
+      id: true,
+      status: true,
+      deadlineAt: true,
+      tabSwitchCount: true,
+      sitting: { include: { exam: true } },
+    },
+  });
+
+  if (!metadata) throw Errors.notFound('Attempt');
+
+  const examSettings = await getGroup('exam', tx);
+  const examJson = metadata.sitting.exam.settings;
+  const examOverrides = examJson && typeof examJson === 'object' && !Array.isArray(examJson)
+    ? examJson as Record<string, unknown>
+    : {};
+  const policy = options.policy ?? resolveInfractionPolicy(examOverrides, examSettings);
+  const closure = attemptClosureReason(metadata, metadata.sitting, policy, new Date());
+  const { endedReason, finalStatus } = resolveScoreFinalization(options, closure);
+
+  // Claim the active row before calculating a score. The status predicate is
+  // re-evaluated after a concurrent update, so only one request can enter the
+  // scoring path. A losing request returns the committed current result.
+  const claimed = await tx.attempt.updateMany({
+    where: { id: metadata.id, status: { in: ['IN_PROGRESS', 'PAUSED'] } },
+    data: {
+      status: finalStatus,
+      submittedAt: new Date(),
+      endedReason,
+      ...(finalStatus === 'TERMINATED' ? { pausedAt: null } : {}),
+    },
+  });
+  if (claimed.count !== 1) {
+    const existing = await tx.result.findFirst({
+      where: { attemptId: metadata.id, isCurrent: true },
+      orderBy: { scoreVersion: 'desc' },
+    });
+    if (existing) {
+      const percent = Number(existing.percent);
+      const bands = await loadBands(tx, metadata.sitting.exam.settings);
+      const resolved = resolveGrade(percent, bands);
+      return {
+        rawScore: Number(existing.rawScore),
+        maxScore: Number(existing.maxScore),
+        percent,
+        grade: existing.grade,
+        gradeLabel: resolved.label,
+        passed: metadata.sitting.exam.passMark != null
+          ? percent >= Number(metadata.sitting.exam.passMark)
+          : percent >= 50,
+      };
+    }
+    throw Errors.conflict('ATTEMPT_CLOSED', 'This attempt has already been submitted.');
+  }
+
+  // Read the paper only after the status claim. A concurrent autosave either
+  // commits before this read and is included, or observes the closed attempt
+  // and is rejected by the save transaction.
+  const attempt = await tx.attempt.findUnique({
+    where: { id: metadata.id },
     include: {
       questions: {
         include: {
@@ -107,17 +181,19 @@ export async function scoreAttempt(
       sitting: { include: { exam: true } },
     },
   });
-
   if (!attempt) throw Errors.notFound('Attempt');
-  if (attempt.status !== 'IN_PROGRESS' && attempt.status !== 'PAUSED') {
-    throw Errors.conflict('ATTEMPT_CLOSED', 'This attempt has already been submitted.');
-  }
 
   const answersByQuestion = new Map(attempt.answers.map((answer) => [answer.questionVersionId, answer]));
   let rawScore = 0;
   let maxScore = 0;
   const sectionTotals = new Map<string, { score: number; max: number }>();
-  const examSettings = await getGroup('exam');
+  const scoringExam = attempt.sitting.exam.settings;
+  const scoringOverrides = scoringExam && typeof scoringExam === 'object' && !Array.isArray(scoringExam)
+    ? scoringExam as Record<string, unknown>
+    : {};
+  const negativeMarking = typeof scoringOverrides.negativeMarking === 'boolean'
+    ? scoringOverrides.negativeMarking
+    : examSettings.negativeMarking;
 
   for (const question of attempt.questions) {
     const marks = Number(question.weightedMarks);
@@ -139,7 +215,7 @@ export async function scoreAttempt(
     if (isCorrect) {
       rawScore += marks;
       totals.score += marks;
-    } else if (examSettings.negativeMarking && selected.size > 0) {
+    } else if (negativeMarking && selected.size > 0) {
       // Deduct 25% penalty for incorrect responses when negative marking is enabled
       const penalty = marks * 0.25;
       rawScore -= penalty;
@@ -195,15 +271,6 @@ export async function scoreAttempt(
     });
   }
 
-  await tx.attempt.update({
-    where: { id: attemptId },
-    data: {
-      status: options.auto ? 'AUTO_SUBMITTED' : 'SUBMITTED',
-      submittedAt: new Date(),
-      endedReason: options.endedReason,
-    },
-  });
-
   return {
     rawScore: Math.round(rawScore * 100) / 100,
     maxScore: Math.round(maxScore * 100) / 100,
@@ -212,6 +279,24 @@ export async function scoreAttempt(
     gradeLabel: label,
     passed,
   };
+}
+
+/**
+ * A normal concurrent submit is idempotent because scoreAttempt returns its
+ * committed result. If the row is closed but has no result at all, do not hide
+ * that inconsistent state from close/reset/retry paths.
+ */
+export async function handleClosedAttemptError(
+  error: unknown,
+  client: Prisma.TransactionClient | typeof prisma,
+  attemptId: string,
+): Promise<void> {
+  if ((error as { code?: string }).code !== 'ATTEMPT_CLOSED') throw error;
+  const result = await client.result.findFirst({
+    where: { attemptId },
+    select: { id: true },
+  });
+  if (!result) throw error;
 }
 
 export function readSelectedPositions(value: Prisma.JsonValue | undefined): number[] {

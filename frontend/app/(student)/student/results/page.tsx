@@ -46,11 +46,13 @@ type ResultsPayload = {
   currentSession?: string;
 };
 
+const EMPTY_RESULTS: ResultCourse[] = [];
+
 export default function StudentResultsPage() {
   const { data, loading, error, reload } = useApi<ResultsPayload>("/student/results");
   const user = useUser();
 
-  const allResults = React.useMemo(() => data?.results ?? [], [data?.results]);
+  const allResults = data?.results ?? EMPTY_RESULTS;
 
   // Dynamically derive quiz periods from the API or from released results.
   // Never hardcode or display unreleased / non-existent sessions.
@@ -69,16 +71,11 @@ export default function StudentResultsPage() {
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  // Synchronize initial session selection once data is loaded
-  React.useEffect(() => {
-    if (!selectedSession && availableSessions.length > 0) {
-      const defaultSess =
-        data?.currentSession && availableSessions.includes(data.currentSession)
-          ? data.currentSession
-          : availableSessions[0];
-      setSelectedSession(defaultSess);
-    }
-  }, [availableSessions, data?.currentSession, selectedSession]);
+  const defaultSession =
+    data?.currentSession && availableSessions.includes(data.currentSession)
+      ? data.currentSession
+      : availableSessions[0] ?? "";
+  const activeSession = selectedSession || defaultSession;
 
   if (loading && !data) {
     return (
@@ -116,7 +113,7 @@ export default function StudentResultsPage() {
     email: user?.me?.email ?? "",
   };
   const filteredResults = allResults.filter((r) => {
-    return !selectedSession || r.session === selectedSession;
+    return !activeSession || r.session === activeSession;
   });
 
   async function handleDownload() {
@@ -127,7 +124,7 @@ export default function StudentResultsPage() {
       await generateResultSlip({
         student,
         results: filteredResults,
-        session: selectedSession,
+        session: activeSession,
       });
     } catch (err) {
       console.error("Result slip generation failed:", err);
@@ -187,9 +184,9 @@ export default function StudentResultsPage() {
       <div className="relative overflow-hidden rounded-3xl bg-linear-to-r from-blue-900 via-blue-800 to-blue-900 text-white p-6 sm:p-8 shadow-md">
         <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div className="space-y-2">
-            {selectedSession && (
+            {activeSession && (
               <span className="inline-flex items-center rounded-md bg-blue-500/30 px-2.5 py-0.5 text-xs font-bold uppercase tracking-wider text-blue-200 backdrop-blur-sm w-fit">
-                Period {selectedSession}
+                Period {activeSession}
               </span>
             )}
             <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
@@ -205,7 +202,7 @@ export default function StudentResultsPage() {
           <div className="flex items-center gap-2 self-end sm:self-auto">
             <span className="text-xs text-slate-500 font-medium">Period:</span>
             <select
-              value={selectedSession}
+              value={activeSession}
               onChange={(e) => setSelectedSession(e.target.value)}
               className="text-xs font-semibold rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 cursor-pointer"
             >

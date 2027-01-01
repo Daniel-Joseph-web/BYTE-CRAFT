@@ -47,23 +47,25 @@ export default function PublicExamResultPage() {
   React.useEffect(() => {
     if (!attemptId) return;
     let active = true;
-    setLoading(true);
-
-    publicApi<{ data: PublicResultData }>(`/public/attempts/${encodeURIComponent(attemptId)}/result`)
-      .then((res) => {
-        if (!active) return;
-        setData(res.data);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(publicErrorMessage(err));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    const initialLoad = window.setTimeout(() => {
+      setLoading(true);
+      void publicApi<{ data: PublicResultData }>(`/public/attempts/${encodeURIComponent(attemptId)}/result`)
+        .then((res) => {
+          if (!active) return;
+          setData(res.data);
+        })
+        .catch((err) => {
+          if (!active) return;
+          setError(publicErrorMessage(err));
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+    }, 0);
 
     return () => {
       active = false;
+      window.clearTimeout(initialLoad);
     };
   }, [attemptId]);
 

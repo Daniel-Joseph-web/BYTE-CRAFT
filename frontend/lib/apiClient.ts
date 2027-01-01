@@ -1,4 +1,4 @@
-import { safeLocalStorage } from "./browser";
+import { safeLocalStorage, saveBlob } from "./browser";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:3001/api/v1";
 
@@ -143,10 +143,7 @@ export async function apiDownload(endpoint: string, filename: string) {
   const res = await request(endpoint, {});
   if (!res.ok) throw await toError(res);
   const blob = await res.blob();
-  if (typeof window !== "undefined" && (window.navigator as any).msSaveBlob) {
-    (window.navigator as any).msSaveBlob(blob, filename);
-    return;
-  }
+  if (saveBlob(blob, filename)) return;
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

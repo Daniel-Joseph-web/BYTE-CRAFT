@@ -80,7 +80,9 @@ export default function BulkImport() {
 
   React.useEffect(() => {
     const preselected = new URLSearchParams(window.location.search).get("subjectId");
-    if (preselected) setSubjectId(preselected);
+    if (!preselected) return;
+    const timer = window.setTimeout(() => setSubjectId(preselected), 0);
+    return () => window.clearTimeout(timer);
   }, []);
 
   const targetLabel = subjectId

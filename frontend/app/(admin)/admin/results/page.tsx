@@ -37,7 +37,8 @@ interface SittingDetailsPayload {
     courseCode: string;
     courseTitle: string;
     startsAt: string;
-    endsAt: string;
+    endsAt: string | null;
+    effectiveCloseAt: string | null;
     status: string;
   };
   stats: {
@@ -57,7 +58,9 @@ interface ResultRow {
   courseTitle: string;
   examTitle: string;
   startsAt: string;
-  endsAt: string;
+  endsAt: string | null;
+  effectiveCloseAt: string | null;
+  activeAttempts: number;
   sittingStatus: string;
   scripts: number;
   flags: number;
@@ -70,6 +73,29 @@ interface ResultRow {
 interface ResultMeta extends PageMeta {
   counts: { pending: number; approved: number; released: number; flagged: number };
 }
+
+const releaseCloseAt = (row: ResultRow) =>
+  row.effectiveCloseAt === undefined ? row.endsAt : row.effectiveCloseAt;
+
+const isReleaseBlocked = (row: ResultRow) => {
+  if (row.activeAttempts > 0) return true;
+  if (row.sittingStatus === "CLOSED" || row.sittingStatus === "CANCELLED") return false;
+  const close = releaseCloseAt(row);
+  return !close || Date.now() < new Date(close).getTime();
+};
+
+const releaseBlockReason = (row: ResultRow) => {
+  if (row.activeAttempts > 0) {
+    return `${row.activeAttempts} candidate(s) are still writing. Results can only be released after every attempt has concluded.`;
+  }
+  const close = releaseCloseAt(row);
+  return close
+    ? `Quiz is currently ongoing until ${fmtDateTime(close)}. Results can only be released after the exam concludes.`
+    : "This quiz has no automatic closing time. An administrator must close the sitting before results can be released.";
+};
+
+const releaseBlockLabel = (row: ResultRow) =>
+  row.activeAttempts > 0 ? "Candidates Active" : "Quiz Ongoing";
 
 const STATUS_LABEL: Record<ResultStatus, string> = {
   PENDING: "Pending approval",
@@ -332,18 +358,14 @@ export default function ResultsProcessing() {
                           <Button
                             size="sm"
                             className="h-8"
-                            disabled={row.sittingStatus !== "CLOSED" && Boolean(row.endsAt && new Date() < new Date(row.endsAt))}
+                            disabled={isReleaseBlocked(row)}
                             onClick={() => setReleasing(row)}
                             title={
-                              row.sittingStatus !== "CLOSED" && Boolean(row.endsAt && new Date() < new Date(row.endsAt))
-                                ? `Quiz is currently ongoing until ${fmtDateTime(row.endsAt)}. Results can only be released after the exam concludes.`
-                                : undefined
+                              isReleaseBlocked(row) ? releaseBlockReason(row) : undefined
                             }
                           >
                             <Send size={14} className="mr-2" />
-                            {row.sittingStatus !== "CLOSED" && Boolean(row.endsAt && new Date() < new Date(row.endsAt))
-                              ? "Quiz Ongoing"
-                              : "Publish"}
+                            {isReleaseBlocked(row) ? releaseBlockLabel(row) : "Publish"}
                           </Button>
                         ) : (
                           <Button
@@ -380,19 +402,18 @@ export default function ResultsProcessing() {
       {releasing && (
         <ConfirmModal
           title={
-            releasing.sittingStatus !== "CLOSED" && Boolean(releasing.endsAt && new Date() < new Date(releasing.endsAt))
+            isReleaseBlocked(releasing)
               ? `Cannot Publish ${releasing.courseCode} Results`
               : `Publish ${releasing.courseCode} results?`
           }
           body={
-            releasing.sittingStatus !== "CLOSED" && Boolean(releasing.endsAt && new Date() < new Date(releasing.endsAt)) ? (
+            isReleaseBlocked(releasing) ? (
               <div className="space-y-3">
                 <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[13px] leading-relaxed flex items-start gap-2.5">
                   <ShieldAlert size={18} className="text-amber-600 shrink-0 mt-0.5" />
                   <div>
                     <strong className="block font-bold mb-1">Quiz In Progress:</strong>
-                    This quiz sitting is scheduled until{" "}
-                    <strong>{fmtDateTime(releasing.endsAt)}</strong>. Results cannot be published to student portals while the quiz is still active.
+                    {releaseBlockReason(releasing)} Results cannot be published to student portals while the quiz is still active.
                   </div>
                 </div>
                 <p className="text-xs text-gray-500">
@@ -413,16 +434,8 @@ export default function ResultsProcessing() {
               </>
             )
           }
-          confirmLabel={
-            releasing.sittingStatus !== "CLOSED" && Boolean(releasing.endsAt && new Date() < new Date(releasing.endsAt))
-              ? "Close"
-              : "Publish results"
-          }
-          onConfirm={
-            releasing.sittingStatus !== "CLOSED" && Boolean(releasing.endsAt && new Date() < new Date(releasing.endsAt))
-              ? () => setReleasing(null)
-              : release
-          }
+          confirmLabel={isReleaseBlocked(releasing) ? "Close" : "Publish results"}
+          onConfirm={isReleaseBlocked(releasing) ? () => setReleasing(null) : release}
           onClose={() => setReleasing(null)}
         />
       )}

@@ -290,10 +290,24 @@ async function start() {
   // Ensure support tickets docket table is provisioned
   await ensureSupportTable().catch(() => {});
 
-  // Periodically synchronize sitting statuses (auto-open scheduled and auto-close expired)
-  void syncSittingStatuses().catch(() => {});
+  // Periodically synchronize sitting statuses (auto-open scheduled and
+  // auto-close expired). Row locks coordinate other API instances; this guard
+  // also prevents overlapping runs inside this process.
+  let sittingSyncRunning = false;
+  const runSittingSync = async () => {
+    if (sittingSyncRunning) return;
+    sittingSyncRunning = true;
+    try {
+      await syncSittingStatuses();
+    } catch {
+      // The next scheduled run retries; request-level reconciliation still works.
+    } finally {
+      sittingSyncRunning = false;
+    }
+  };
+  void runSittingSync();
   const syncInterval = setInterval(() => {
-    void syncSittingStatuses().catch(() => {});
+    void runSittingSync();
   }, 15_000);
 
   // Keep-Alive Pulse: Render free instances spin down after 15 minutes of inactivity.

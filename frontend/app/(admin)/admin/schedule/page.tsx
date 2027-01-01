@@ -41,7 +41,7 @@ interface Sitting {
   audience: string;
   sessionName: string | null;
   startsAt: string;
-  endsAt: string;
+  endsAt: string | null;
   durationMin: number;
   venue: string | null;
   status: SittingStatus;
@@ -321,7 +321,7 @@ export default function AdminExamSchedule() {
                         </div>
                         <div className="flex items-center gap-1.5 text-[13px] text-gray-500">
                           <Clock size={14} className="text-gray-400" />
-                          {lagosTime(slot.startsAt)} – {lagosTime(slot.endsAt)} ({slot.durationMin} min)
+                          {lagosTime(slot.startsAt)} – {slot.endsAt ? lagosTime(slot.endsAt) : "No closing time"} ({slot.durationMin} min)
                         </div>
                       </td>
                       <td className="px-6 py-4">
@@ -838,7 +838,8 @@ function SchedulePanel({
   const [examId, setExamId] = React.useState(sitting?.examId ?? exams[0]?.id ?? "");
   const [date, setDate] = React.useState(sitting ? lagosDate(sitting.startsAt) : lagosDate(new Date().toISOString()));
   const [time, setTime] = React.useState(sitting ? lagosTime(sitting.startsAt) : "09:00");
-  const [endTime, setEndTime] = React.useState(sitting ? lagosTime(sitting.endsAt) : "");
+  const [endDate, setEndDate] = React.useState(sitting?.endsAt ? lagosDate(sitting.endsAt) : "");
+  const [endTime, setEndTime] = React.useState(sitting?.endsAt ? lagosTime(sitting.endsAt) : "");
   const [invigilatorIds, setInvigilatorIds] = React.useState<string[]>(
     sitting?.invigilators.map((i) => i.id) ?? [],
   );
@@ -849,7 +850,10 @@ function SchedulePanel({
   const candidateDuration = exam?.durationMin ?? sitting?.durationMin ?? 60;
 
   React.useEffect(() => {
-    if (!examId && exams.length) setExamId(exams[0].id);
+    if (examId || !exams.length) return;
+    const firstExamId = exams[0].id;
+    const timer = window.setTimeout(() => setExamId(firstExamId), 0);
+    return () => window.clearTimeout(timer);
   }, [examId, exams]);
 
   const toggleInvigilator = (id: string) => {
@@ -863,7 +867,15 @@ function SchedulePanel({
       if (!examId) throw { message: "Choose a quiz to schedule." };
       if (!date || !time) throw { message: "Enter the date and start time." };
       const startsAt = new Date(`${date}T${time}:00+01:00`).toISOString();
-      const endsAt = endTime ? new Date(`${date}T${endTime}:00+01:00`).toISOString() : undefined;
+      if (Boolean(endDate) !== Boolean(endTime)) {
+        throw { message: "Enter both the closing date and closing time, or leave both blank." };
+      }
+      const endsAt = endDate && endTime
+        ? new Date(`${endDate}T${endTime}:00+01:00`).toISOString()
+        : null;
+      if (endsAt && new Date(endsAt) <= new Date(startsAt)) {
+        throw { message: "The closing date and time must be after the start date and time." };
+      }
 
       if (mode === "create") {
         const res = await apiClient<{ data: { accessCode?: string } }>("/admin/schedule", {
@@ -871,7 +883,7 @@ function SchedulePanel({
           body: JSON.stringify({
             examId,
             startsAt,
-            ...(endsAt ? { endsAt } : {}),
+            endsAt,
             durationMin: Number(candidateDuration),
             invigilatorIds,
           }),
@@ -882,7 +894,7 @@ function SchedulePanel({
           method: "PATCH",
           body: JSON.stringify({
             startsAt,
-            ...(endsAt ? { endsAt } : {}),
+            endsAt,
             durationMin: Number(candidateDuration),
             invigilatorIds,
           }),
@@ -966,36 +978,45 @@ function SchedulePanel({
                     <Input type="time" value={time} onChange={(e) => setTime(e.target.value)} />
                   </div>
                 </div>
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-sm font-medium text-slate-700 mb-1.5 flex items-center justify-between">
-                      <span>Candidate Time</span>
-                      <span className="text-[11px] font-medium text-amber-700 flex items-center gap-1">
-                        <Lock size={11} /> Author Fixed
-                      </span>
-                    </label>
-                    <Input
-                      type="number"
-                      value={candidateDuration}
-                      disabled
-                      className="bg-slate-100 text-slate-700 cursor-not-allowed font-semibold"
-                    />
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      Duration is fixed by the author at {candidateDuration} mins.
-                    </p>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 mb-1.5 flex items-center justify-between">
+                    <span>Candidate Time</span>
+                    <span className="text-[11px] font-medium text-amber-700 flex items-center gap-1">
+                      <Lock size={11} /> Author Fixed
+                    </span>
+                  </label>
+                  <Input
+                    type="number"
+                    value={candidateDuration}
+                    disabled
+                    className="bg-slate-100 text-slate-700 cursor-not-allowed font-semibold"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Duration is fixed by the author at {candidateDuration} mins.
+                  </p>
+                </div>
+                <div className="rounded-lg border border-slate-200 p-4 space-y-3">
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1.5">Closing Date (Optional)</label>
+                      <Input
+                        type="date"
+                        value={endDate}
+                        onChange={(e) => setEndDate(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1.5">Closing Time (Optional)</label>
+                      <Input
+                        type="time"
+                        value={endTime}
+                        onChange={(e) => setEndTime(e.target.value)}
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-700 mb-1.5">Window Closes (Optional)</label>
-                    <Input
-                      type="time"
-                      value={endTime}
-                      placeholder="Leave blank for exact duration"
-                      onChange={(e) => setEndTime(e.target.value)}
-                    />
-                    <p className="text-[11px] text-slate-500 mt-1">
-                      Quiz window end time (WAT UTC+1).
-                    </p>
-                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Leave both blank to keep the quiz open without an automatic closing time. Enter both to close it on that date and time (WAT, UTC+1).
+                  </p>
                 </div>
 
 

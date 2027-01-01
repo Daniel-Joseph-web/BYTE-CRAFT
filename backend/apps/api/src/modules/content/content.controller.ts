@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { env } from '../../config/env';
 import { prisma } from '../../lib/prisma';
 import { ownedQuestionWhere } from './questions.controller';
+import { sittingCloseForAttempt } from '../../lib/exam-policy';
 
 export const getContentCourses = async (_req: Request, res: Response) => {
   // Byte Craft's content router is ADMIN-only and the bank is shared: every
@@ -93,7 +94,10 @@ export const listExams = async (req: Request, res: Response) => {
           status: true,
           venue: true,
           isPublic: true,
-          _count: { select: { attempts: true } },
+          attempts: {
+            where: { status: { not: 'NOT_STARTED' } },
+            select: { id: true },
+          },
         },
         orderBy: { startsAt: 'desc' },
       },
@@ -138,6 +142,11 @@ export const listExams = async (req: Request, res: Response) => {
         accessCode,
         publicOpensAt: exam.publicOpensAt,
         publicClosesAt: exam.publicClosesAt,
+        effectiveCloseAt: sittingCloseForAttempt({
+          isPublic: latestSitting?.isPublic ?? false,
+          endsAt: latestSitting?.endsAt,
+          exam: { audience: exam.audience, publicClosesAt: exam.publicClosesAt },
+        }),
         publishedAt: exam.publishedAt,
         settings: exam.settings,
         sitting: latestSitting
@@ -152,7 +161,7 @@ export const listExams = async (req: Request, res: Response) => {
         sectionCount: exam._count.sections,
         questionCount: exam.sections.reduce((sum, section) => sum + section._count.questions, 0),
         sittingCount: exam._count.sittings,
-        attemptCount: exam.sittings.reduce((sum, sitting) => sum + sitting._count.attempts, 0),
+        attemptCount: exam.sittings.reduce((sum, sitting) => sum + sitting.attempts.length, 0),
         createdAt: exam.createdAt,
       };
     }),

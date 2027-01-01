@@ -267,9 +267,12 @@ export default function SystemSettings() {
 
   useEffect(() => {
     if (!data) return;
-    const next = toForms(data);
-    setForms(next);
-    setBaseline(next);
+    const timer = window.setTimeout(() => {
+      const next = toForms(data);
+      setForms(next);
+      setBaseline(next);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [data]);
 
   const setGroup = <G extends Group>(group: G, patch: Partial<FormState[G]>) => {
@@ -671,10 +674,10 @@ export default function SystemSettings() {
                         }
                       />
                     </Field>
-                    <Field label="Tab-switch flag limit" hint="0–20 switches before a flag.">
+                      <Field label="Focus-loss auto-submit limit" hint="Default: 3. The attempt is submitted and locked at this limit.">
                       <Input
                         type="number"
-                        min={0}
+                        min={1}
                         max={20}
                         value={forms.exam.tabSwitchLimit}
                         onChange={(e) => setGroup("exam", { tabSwitchLimit: e.target.value })}
@@ -687,7 +690,7 @@ export default function SystemSettings() {
                       checked={forms.exam.antiCheatEnabled}
                       onChange={(value) => setGroup("exam", { antiCheatEnabled: value })}
                       title="Anti-Cheat Tab Switching Monitor"
-                      description="Monitors browser focus and tab switches; alerts candidate twice and automatically submits and logs out on 3rd violation."
+                      description="Monitors tab/window focus loss. The candidate can resume after warnings; the configured limit (default 3) auto-submits and locks access until an admin grants a retake."
                     />
                     <Toggle
                       checked={forms.exam.shuffleQuestions}

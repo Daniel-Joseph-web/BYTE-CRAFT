@@ -8,6 +8,7 @@ import { LAGOS_OFFSET_MS, fmtDay, sendCsv, toCsv, todayLagos, uuidParam } from '
 import { closeExpiredSittings } from '../student/student.service';
 import { scoreAttempt } from '../public-exams/scoring';
 import { publishRealtimeEvent } from '../../lib/realtime';
+import { sittingCloseForAttempt } from '../../lib/exam-policy';
 
 const OFFLINE_AFTER_SEC = 60;
 
@@ -59,7 +60,13 @@ const liveInclude = {
     },
   },
   venueRef: { select: { id: true, code: true, name: true, capacity: true } },
-  _count: { select: { students: true, invigilators: true, attempts: true } },
+  _count: {
+    select: {
+      students: true,
+      invigilators: true,
+      attempts: { where: { status: { not: 'NOT_STARTED' } } },
+    },
+  },
 } satisfies Prisma.SittingInclude;
 
 type LiveSitting = Prisma.SittingGetPayload<{ include: typeof liveInclude }>;
@@ -290,7 +297,7 @@ export const getLiveSitting = async (req: Request, res: Response) => {
   const id = sitting.id;
 
   const attempts = await prisma.attempt.findMany({
-    where: { sittingId: id },
+    where: { sittingId: id, status: { not: 'NOT_STARTED' } },
     orderBy: { attemptNo: 'desc' },
     include: {
       flags: {
@@ -508,6 +515,9 @@ export const intervene = async (req: Request, res: Response) => {
   const sittingId = sitting.id;
 
   const result = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${sittingId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM exams WHERE id = ${sitting.examId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM attempts WHERE id = ${body.attemptId} FOR UPDATE`;
     const attempt = await tx.attempt.findUnique({ where: { id: body.attemptId } });
     if (!attempt || (attempt.sittingId !== sittingId && attempt.sittingId !== rawId)) {
       throw Errors.notFound('Attempt');
@@ -546,11 +556,13 @@ export const intervene = async (req: Request, res: Response) => {
           throw Errors.conflict('NOT_RUNNING', 'Extra time can only be given to a running attempt.');
         }
         const minutes = body.minutes as number;
+        const close = sittingCloseForAttempt(sitting);
+        const extended = attempt.deadlineAt
+          ? new Date(attempt.deadlineAt.getTime() + minutes * 60_000)
+          : close;
         data = {
           extraMinutes: attempt.extraMinutes + minutes,
-          ...(attempt.deadlineAt
-            ? { deadlineAt: new Date(attempt.deadlineAt.getTime() + minutes * 60_000) }
-            : {}),
+          deadlineAt: extended && close && close < extended ? close : extended,
         };
         params = { minutes };
         break;
@@ -565,16 +577,12 @@ export const intervene = async (req: Request, res: Response) => {
         if (!['IN_PROGRESS', 'PAUSED'].includes(attempt.status)) {
           throw Errors.conflict('NOT_RUNNING', 'Only a running attempt can be ended.');
         }
-        data = {
-          status: 'TERMINATED',
-          endedReason: 'INVIGILATOR_END',
-          submittedAt: now,
-          pausedAt: null,
-        };
+        // scoreAttempt claims the active row and writes the final status and
+        // result in the same transaction; do not overwrite it afterwards.
         await scoreAttempt(tx, attempt.id, {
           auto: true,
-          endedReason: 'AUTO_SUBMIT',
-        }).catch(() => {});
+          endedReason: 'INVIGILATOR_END',
+        });
         break;
       }
       case 'MESSAGE': {
@@ -585,7 +593,8 @@ export const intervene = async (req: Request, res: Response) => {
 
     const updated = Object.keys(data).length
       ? await tx.attempt.update({ where: { id: attempt.id }, data })
-      : attempt;
+      : await tx.attempt.findUnique({ where: { id: attempt.id } });
+    if (!updated) throw Errors.notFound('Attempt');
 
     await tx.intervention.create({
       data: {
@@ -716,19 +725,23 @@ export const extendAll = async (req: Request, res: Response) => {
   const sittingId = sitting.id;
 
   const result = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sittings WHERE id = ${sittingId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM exams WHERE id = ${sitting.examId} FOR UPDATE`;
     const attempts = await tx.attempt.findMany({
       where: { sittingId, status: { in: ['IN_PROGRESS', 'PAUSED'] } },
       select: { id: true, studentId: true, extraMinutes: true, deadlineAt: true },
     });
+    const close = sittingCloseForAttempt(sitting);
 
     for (const attempt of attempts) {
+      const extended = attempt.deadlineAt
+        ? new Date(attempt.deadlineAt.getTime() + body.minutes * 60_000)
+        : close;
       await tx.attempt.update({
         where: { id: attempt.id },
         data: {
           extraMinutes: attempt.extraMinutes + body.minutes,
-          ...(attempt.deadlineAt
-            ? { deadlineAt: new Date(attempt.deadlineAt.getTime() + body.minutes * 60_000) }
-            : {}),
+          deadlineAt: extended && close && close < extended ? close : extended,
         },
       });
     }
@@ -918,6 +931,8 @@ export const exportProctorLog = async (req: Request, res: Response) => {
         select: { studentId: true, seatLabel: true, student: { select: { names: true, email: true } } },
       },
       attempts: {
+        where: { status: { not: 'NOT_STARTED' } },
+        orderBy: { attemptNo: 'desc' },
         select: {
           id: true,
           studentId: true,

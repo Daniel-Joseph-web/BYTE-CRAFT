@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useMemo } from "react";
+import { useMounted } from "@/lib/useMounted";
 import Link from "next/link";
 import { Card, StatCard } from "@/components/ui/card";
 import { useApi } from "@/lib/useApi";
@@ -134,7 +135,7 @@ const formatWhen = (iso: string) => {
 };
 
 export default function AdminDashboard() {
-  const [mounted, setMounted] = useState(false);
+  const mounted = useMounted();
   const [timeRange, setTimeRange] = useState<"7d" | "14d" | "30d">("14d");
   const [chartType, setChartType] = useState<"area" | "bar">("area");
   const [metric, setMetric] = useState<"logins" | "exams">("logins");
@@ -175,10 +176,6 @@ export default function AdminDashboard() {
     role: "STUDENT" as (typeof ROLE_OPTIONS)[number]["key"],
     password: "",
   });
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   const stats = data?.stats;
   const series = data?.series ?? [];
@@ -248,7 +245,7 @@ export default function AdminDashboard() {
           <h2 className="text-[20px] font-semibold text-gray-900 tracking-tight">
             Welcome back, {firstName}
           </h2>
-          <p className="text-gray-500 text-[14px] mt-0.5">Here's what's happening on your quiz platform today.</p>
+          <p className="text-gray-500 text-[14px] mt-0.5">Here&apos;s what&apos;s happening on your quiz platform today.</p>
         </div>
         <div className="flex items-center gap-2 text-[12px] text-gray-500 bg-white border border-gray-200 px-3 py-1.5 rounded-md shadow-xs">
           <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>

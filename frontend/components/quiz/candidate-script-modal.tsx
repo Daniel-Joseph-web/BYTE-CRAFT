@@ -142,7 +142,8 @@ export function CandidateScriptModal({
   }, [attemptId, role]);
 
   React.useEffect(() => {
-    fetchScript();
+    const initialFetch = window.setTimeout(() => void fetchScript(), 0);
+    return () => window.clearTimeout(initialFetch);
   }, [fetchScript]);
 
   const handleScoreOverrideSubmit = async (e: React.FormEvent) => {

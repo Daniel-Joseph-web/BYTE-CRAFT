@@ -10,6 +10,7 @@ import { useApi, useDebounced, type PageMeta } from "@/lib/useApi";
 import { useAction } from "@/lib/useAction";
 import { apiClient, apiDownload } from "@/lib/apiClient";
 import { useToast } from "@/components/ui/toast";
+import { errMessage } from "@/components/admin/ui";
 import { fmtDateTime, toCsv, parseCsv, downloadText, ROLE_LABEL } from "@/lib/format";
 import {
   Search,
@@ -117,11 +118,6 @@ export default function UsersAndRoles() {
   const { data: users = [], meta, loading, error, reload } = useApi<ApiUser[]>(
     `/admin/users?${query}`,
   );
-
-  // Reset to page 1 whenever a filter changes.
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [debouncedSearch, roleFilter, statusFilter]);
 
   const pageMeta: PageMeta = meta ?? {
     page: currentPage,
@@ -264,10 +260,10 @@ export default function UsersAndRoles() {
               method: "PUT",
               body: JSON.stringify({ courseIds: assignedCourseIds }),
             });
-          } catch (err: any) {
+          } catch (err: unknown) {
             toast({
               title: "Course assignment",
-              description: err?.message || "Failed to update assigned courses.",
+              description: errMessage(err, "Failed to update assigned courses."),
               variant: "error",
             });
           }
@@ -504,7 +500,7 @@ export default function UsersAndRoles() {
             <Input
               placeholder="Search name or email..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }}
               className="pl-9 h-9.5 text-[13px] bg-white"
             />
           </div>
@@ -512,7 +508,7 @@ export default function UsersAndRoles() {
           <div className="flex items-center gap-2">
             <select
               value={roleFilter}
-              onChange={(e) => setRoleFilter(e.target.value as "" | RoleKey)}
+              onChange={(e) => { setRoleFilter(e.target.value as "" | RoleKey); setCurrentPage(1); }}
               className="h-9.5 rounded-[6px] border border-gray-300 bg-white px-3 py-1.5 text-[13px] font-medium text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
             >
               <option value="">All roles</option>
@@ -523,7 +519,7 @@ export default function UsersAndRoles() {
 
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as "" | UserStatus)}
+              onChange={(e) => { setStatusFilter(e.target.value as "" | UserStatus); setCurrentPage(1); }}
               className="h-9.5 rounded-[6px] border border-gray-300 bg-white px-3 py-1.5 text-[13px] font-medium text-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer"
             >
               <option value="">All statuses</option>
