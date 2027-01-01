@@ -175,6 +175,9 @@ export function ConfirmModal({
       // Caller closes the modal on success (so it can show a toast first).
     } catch (e) {
       setError(errMessage(e));
+    } finally {
+      // Callers may handle and display an error themselves instead of
+      // rethrowing it. Always leave the loading state so the dialog can retry.
       setPending(false);
     }
   };
