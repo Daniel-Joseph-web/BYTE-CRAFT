@@ -89,6 +89,8 @@ const ANSWER_SOURCE: Record<string, string> = {
   AI_GENERATED: "AI generated",
 };
 
+const MAX_BULK_DELETE_SELECTION = 200;
+
 export default function QuestionBank() {
   const router = useRouter();
   const toast = useToast();
@@ -129,6 +131,12 @@ export default function QuestionBank() {
   const rows = data ?? [];
 
   const hasFilters = !!(search || scope || difficulty || status);
+
+  // Never delete hidden selections left over from a different filter.
+  const resetSelectionForFilters = () => {
+    setSelectedIds(new Set());
+    setBulkDeleteOpen(false);
+  };
 
   const handleToggleStatus = async (row: QuestionRow) => {
     if (togglingId) return;
@@ -178,13 +186,27 @@ export default function QuestionBank() {
       if (allOnPageSelected) {
         for (const r of rows) next.delete(r.id);
       } else {
-        for (const r of rows) next.add(r.id);
+        for (const r of rows) {
+          if (next.size >= MAX_BULK_DELETE_SELECTION && !next.has(r.id)) break;
+          next.add(r.id);
+        }
       }
       return next;
     });
+    if (
+      !allOnPageSelected &&
+      selectedIds.size + rows.filter((r) => !selectedIds.has(r.id)).length >
+        MAX_BULK_DELETE_SELECTION
+    ) {
+      toast.show(`You can select up to ${MAX_BULK_DELETE_SELECTION} questions per bulk delete.`, "err");
+    }
   };
 
   const toggleSelectOne = (id: string) => {
+    if (!selectedIds.has(id) && selectedIds.size >= MAX_BULK_DELETE_SELECTION) {
+      toast.show(`You can select up to ${MAX_BULK_DELETE_SELECTION} questions per bulk delete.`, "err");
+      return;
+    }
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -196,23 +218,34 @@ export default function QuestionBank() {
   const handleBulkDelete = async () => {
     const ids = [...selectedIds];
     if (ids.length === 0 || bulkDeleting) return;
+    if (ids.length > MAX_BULK_DELETE_SELECTION) {
+      toast.show(`Select no more than ${MAX_BULK_DELETE_SELECTION} questions per bulk delete.`, "err");
+      return;
+    }
     setBulkDeleting(true);
     try {
-      const res = await apiClient<{ data: { deleted: number; skippedInUse: number } }>(
+      const res = await apiClient<{
+        data: { deleted: number; skippedInUse: number; missing?: number };
+      }>(
         "/content/questions/bulk-delete",
         {
           method: "POST",
           body: JSON.stringify({ questionIds: ids }),
         },
       );
-      const { deleted, skippedInUse } = res.data;
+      const { deleted, skippedInUse, missing = 0 } = res.data;
+      const messages = [`Deleted ${deleted} question${deleted === 1 ? "" : "s"}.`];
       if (skippedInUse > 0) {
-        toast.show(
-          `Deleted ${deleted} question(s). ${skippedInUse} skipped because they are used in candidate attempts.`,
+        messages.push(
+          `${skippedInUse} skipped because they are used in exams or candidate attempts.`,
         );
-      } else {
-        toast.show(`Deleted ${deleted} question${deleted === 1 ? "" : "s"}.`);
       }
+      if (missing > 0) {
+        messages.push(
+          `${missing} selected question${missing === 1 ? " was" : "s were"} not found.`,
+        );
+      }
+      toast.show(messages.join(" "));
       setSelectedIds(new Set());
       setBulkDeleteOpen(false);
       await reload();
@@ -263,6 +296,7 @@ export default function QuestionBank() {
             onChange={(e) => {
               setScope(e.target.value);
               setPage(1);
+              resetSelectionForFilters();
             }}
           >
             <option value="">All quiz titles</option>
@@ -283,6 +317,7 @@ export default function QuestionBank() {
               onChange={(e) => {
                 setSearch(e.target.value);
                 setPage(1);
+                resetSelectionForFilters();
               }}
             />
           </div>
@@ -293,6 +328,7 @@ export default function QuestionBank() {
             onChange={(e) => {
               setDifficulty(e.target.value);
               setPage(1);
+              resetSelectionForFilters();
             }}
           >
             <option value="">All difficulties</option>
@@ -307,6 +343,7 @@ export default function QuestionBank() {
             onChange={(e) => {
               setStatus(e.target.value);
               setPage(1);
+              resetSelectionForFilters();
             }}
           >
             <option value="">All statuses</option>
@@ -323,6 +360,7 @@ export default function QuestionBank() {
                 setDifficulty("");
                 setStatus("");
                 setPage(1);
+                resetSelectionForFilters();
               }}
               className="text-[13px] flex items-center text-blue-600 hover:text-blue-800 font-medium px-2 py-2"
             >
@@ -334,7 +372,10 @@ export default function QuestionBank() {
           {selectedIds.size > 0 && (
             <div className="px-4 py-2.5 border-b border-blue-200 bg-blue-50/70 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3 text-[13px] font-medium text-blue-950">
-                <span>{selectedIds.size} selected</span>
+                <span>
+                  {selectedIds.size} selected
+                  {selectedIds.size === MAX_BULK_DELETE_SELECTION ? " (maximum per bulk delete)" : ""}
+                </span>
                 <button
                   type="button"
                   onClick={() => setSelectedIds(new Set())}
@@ -551,7 +592,7 @@ export default function QuestionBank() {
       {deletingQuestion && (
         <ConfirmModal
           title="Delete question"
-          body="Are you sure you want to delete this question? This will remove it from the question bank. If it is already bound to active candidate quiz attempts, deletion will be blocked."
+          body="Are you sure you want to delete this question? This will remove it from the question bank. If it is used in an exam or candidate attempt, deletion will be blocked."
           confirmLabel="Delete question"
           danger
           onConfirm={handleDeleteQuestion}
@@ -562,7 +603,7 @@ export default function QuestionBank() {
       {bulkDeleteOpen && (
         <ConfirmModal
           title={`Delete ${selectedIds.size} question${selectedIds.size === 1 ? "" : "s"}`}
-          body={`Are you sure you want to delete ${selectedIds.size} selected question${selectedIds.size === 1 ? "" : "s"}? Questions already used in candidate quiz attempts will be skipped.`}
+          body={`Are you sure you want to delete ${selectedIds.size} selected question${selectedIds.size === 1 ? "" : "s"}? Questions used in exams or candidate attempts will be skipped.`}
           confirmLabel={bulkDeleting ? "Deleting..." : `Delete ${selectedIds.size} selected`}
           danger
           onConfirm={handleBulkDelete}

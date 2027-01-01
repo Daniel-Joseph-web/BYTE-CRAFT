@@ -74,6 +74,44 @@ const versionInclude = {
   options: { orderBy: { position: 'asc' as const }, include: { media: true } },
 } satisfies Prisma.QuestionVersionInclude;
 
+// Deletion must preserve exam papers and candidate history. Counting the
+// relations avoids loading every historical row just to decide whether a
+// question is safe to remove.
+const questionHistoryInclude = {
+  versions: {
+    select: {
+      id: true,
+      _count: {
+        select: {
+          examQs: true,
+          attemptQs: true,
+          answers: true,
+          answerEvents: true,
+        },
+      },
+    },
+  },
+} as const;
+
+type QuestionHistoryVersion = {
+  _count?: {
+    examQs?: number;
+    attemptQs?: number;
+    answers?: number;
+    answerEvents?: number;
+  };
+};
+
+function hasExamOrCandidateHistory(question: { versions: QuestionHistoryVersion[] }) {
+  return question.versions.some((version) => {
+    const counts = version._count;
+    return Boolean(
+      counts &&
+        (counts.examQs || counts.attemptQs || counts.answers || counts.answerEvents),
+    );
+  });
+}
+
 type VersionWithMedia = Prisma.QuestionVersionGetPayload<{ include: typeof versionInclude }>;
 
 const presentVersion = (version: VersionWithMedia) => ({
@@ -588,9 +626,7 @@ export const deleteQuestion = async (req: Request, res: Response) => {
 
   const question = await prisma.question.findUnique({
     where: { id },
-    include: {
-      versions: { select: { id: true } },
-    },
+    include: questionHistoryInclude,
   });
 
   if (!question) {
@@ -606,17 +642,14 @@ export const deleteQuestion = async (req: Request, res: Response) => {
     });
   }
 
-  // Prevent deletion if the question has already been delivered to candidates
   const versionIds = question.versions.map((v) => v.id);
-  const inAttempt = await prisma.attemptQuestion.findFirst({
-    where: { questionVersionId: { in: versionIds } },
-    select: { attemptId: true },
-  });
 
-  if (inAttempt) {
+  // Keep exam papers and candidate history intact. Relation counts loaded
+  // above cover exam questions, attempts, answers, and answer events.
+  if (hasExamOrCandidateHistory(question)) {
     throw Errors.conflict(
       'QUESTION_IN_USE',
-      'This question cannot be deleted because it is recorded in candidate examination attempts.',
+      'This question is used in an exam or candidate attempt and cannot be deleted.',
     );
   }
 
@@ -630,9 +663,6 @@ export const deleteQuestion = async (req: Request, res: Response) => {
     if (versionIds.length > 0) {
       await tx.moderationReview.deleteMany({
         where: { targetType: 'QUESTION_VERSION', targetId: { in: versionIds } },
-      });
-      await tx.examQuestion.deleteMany({
-        where: { questionVersionId: { in: versionIds } },
       });
       await tx.option.deleteMany({
         where: { versionId: { in: versionIds } },
@@ -674,23 +704,17 @@ export const bulkDeleteQuestions = async (req: Request, res: Response) => {
 
   const questions = await prisma.question.findMany({
     where: { id: { in: uniqueIds } },
-    include: { versions: { select: { id: true } } },
+    include: questionHistoryInclude,
   });
 
+  const foundIds = new Set(questions.map((question) => question.id));
+  const missing = uniqueIds.filter((id) => !foundIds.has(id)).length;
+
   if (questions.length === 0) {
-    return res.json({ data: { deleted: 0, skippedInUse: 0 } });
+    return res.json({ data: { deleted: 0, skippedInUse: 0, missing } });
   }
 
-  const allVersionIds = questions.flatMap((q) => q.versions.map((v) => v.id));
-  const usedAttempts = allVersionIds.length
-    ? await prisma.attemptQuestion.findMany({
-        where: { questionVersionId: { in: allVersionIds } },
-        select: { questionVersionId: true },
-      })
-    : [];
-  const usedVersionSet = new Set(usedAttempts.map((a) => a.questionVersionId));
-
-  const deletable = questions.filter((q) => !q.versions.some((v) => usedVersionSet.has(v.id)));
+  const deletable = questions.filter((question) => !hasExamOrCandidateHistory(question));
   const skippedInUse = questions.length - deletable.length;
 
   if (deletable.length > 0) {
@@ -706,9 +730,6 @@ export const bulkDeleteQuestions = async (req: Request, res: Response) => {
       if (deletableVersionIds.length > 0) {
         await tx.moderationReview.deleteMany({
           where: { targetType: 'QUESTION_VERSION', targetId: { in: deletableVersionIds } },
-        });
-        await tx.examQuestion.deleteMany({
-          where: { questionVersionId: { in: deletableVersionIds } },
         });
         await tx.option.deleteMany({
           where: { versionId: { in: deletableVersionIds } },
@@ -726,12 +747,12 @@ export const bulkDeleteQuestions = async (req: Request, res: Response) => {
         action: 'question.bulk_delete',
         targetType: 'Question',
         targetId: 'bulk',
-        after: { deletedCount: deletableIds.length, skippedInUse },
+        after: { deletedCount: deletableIds.length, skippedInUse, missing },
       });
     });
   }
 
-  res.json({ data: { deleted: deletable.length, skippedInUse } });
+  res.json({ data: { deleted: deletable.length, skippedInUse, missing } });
 };
 
 
