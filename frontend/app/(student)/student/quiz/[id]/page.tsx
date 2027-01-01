@@ -1467,7 +1467,7 @@ export default function ExamAttemptPage() {
 
             {/* Options */}
             <div className="space-y-3.5 mb-12">
-              {q.options.map((opt) => {
+              {q.options.map((opt, optionIndex) => {
                 const isSelected = selectedPositions.includes(opt.position);
                 return (
                   <label
@@ -1504,7 +1504,7 @@ export default function ExamAttemptPage() {
                       )}
                     </div>
                     <span className="font-semibold text-gray-700 dark:text-slate-300 w-8 shrink-0">
-                      {opt.position <= 26 ? String.fromCharCode(64 + opt.position) : opt.position}.
+                      {String.fromCharCode(65 + optionIndex)}.
                     </span>
                     <span className="text-[15px] sm:text-[16px] text-gray-900 dark:text-slate-100 flex-1">
                       <MathText text={opt.text} />
